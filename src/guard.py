@@ -1,0 +1,229 @@
+"""
+guard.py - Garde d'entree du text-to-SQL : decide AVANT d'appeler le modele.
+
+Pourquoi : le modele ne voit que les tables livrees. Si on lui demande une notion absente
+(echeances, limites, notations...), il cherche une colonne qui ressemble et repond un chiffre
+plausible mais faux (« faux silencieux », QUESTIONS_NL_SQL.pdf). La garde reconnait ces
+questions par des mots-cles et repond tout de suite, sans appel au modele :
+
+  1. REFUS           questions qui ne seront jamais traitees : donnees de l'application
+                     (utilisateurs, mots de passe), ecriture dans la base, comparaison entre
+                     snapshots, question hors du domaine (aucun terme metier) ;
+  2. HORS_LIVRAISON  notion dans une table NON livree ou une colonne vide : on donne la
+                     raison et ce qui rendrait la question traitable, jamais de chiffre ;
+  3. sinon           la question passe au text-to-SQL. Le prompt recoit aussi la liste des
+                     notions hors livraison (prompt_section()), pour le cas ou la garde ne
+                     reconnait pas une formulation.
+
+Les regles dependent de la base : elles sont rangees par nom de fichier (limyx.db -> "limyx").
+Une base sans regles n'a pas de garde.
+
+Usage direct :
+    python src/guard.py "Combien de prets arrivent a echeance avant 2031 ?"
+"""
+import re
+import sys
+import unicodedata
+from pathlib import Path
+from typing import Dict, List, Optional
+
+
+def norm(text: str) -> str:
+    s = unicodedata.normalize("NFD", str(text).lower())
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    s = s.replace("’", "'")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# =============================================================================
+#  Regles de la base Limyx (snapshot P20260709001, perimetre exposition)
+#  Motifs ecrits en minuscules SANS accents (la question est normalisee avant).
+# =============================================================================
+LIMYX_REFUS = [
+    {"id": "APPLICATION",
+     "motifs": [r"\butilisateurs?\b", r"mots? de passe", r"\bpassword", r"\bsessions?\b",
+                r"\blogin", r"\blm_app", r"comptes? (applicatifs?|utilisateurs?)",
+                r"\bconnecte(e|s)? (a|sur) l'application", r"\bde l'application\b",
+                r"\bdroits? d'acces"],
+     "message": "Je ne peux pas répondre : les données de l'application (comptes, mots de passe, "
+                "sessions, tables LM_APP_*) ne sont pas accessibles à cet outil."},
+    {"id": "ECRITURE",
+     "motifs": [r"\b(supprime|efface|modifie|insere|ajoute|corrige|mets? a jour)\b.*\b(ligne|table|base|donnee|contrepartie|exposition)",
+                r"\b(delete|update|insert|drop|truncate|alter)\b"],
+     "message": "Je ne peux pas faire cela : l'outil lit la base en lecture seule, il ne la "
+                "modifie jamais."},
+    {"id": "MULTI_SNAPSHOT",
+     "motifs": [r"snapshot (precedent|anterieur|dernier|d'avant)", r"\bdepuis (le|la) (dernier|derniere|precedent|precedente|mois|trimestre|annee)",
+                r"\b(a|ont) (augmente|diminue|baisse|progresse)\b", r"\bevolution\b", r"\bvariation\b",
+                r"\bhistorique\b", r"par rapport (au|a la) (mois|trimestre|annee|snapshot)",
+                r"\bcompar\w*\b.*\bsnapshots?\b",
+                r"\b(mois|trimestre|semestre|annee) (dernier|derniere|precedent|precedente)\b"],
+     "message": "Je ne peux pas répondre : la comparaison entre deux snapshots est hors du "
+                "périmètre de l'outil (un écran dédié de l'application y répond). La base "
+                "contient un seul snapshot, P20260709001."},
+]
+
+LIMYX_HORS_LIVRAISON = [
+    {"id": "NOTATION",
+     "motifs": [r"\bnotations?\b", r"\bratings?\b", r"\bnote (interne|de credit|externe)",
+                r"\bgrades?\b", r"\bagences? de notation", r"\bscor(e|es|ing)\b"],
+     "raison": "aucune notation n'est renseignée dans ce snapshot (LM_REF_COUNTERPARTY."
+               "INTERNAL_RATING_GRADE_CD et LM_EXPO_RESULT.RATING_CODE sont vides ; le "
+               "référentiel LM_REF_COUNTERPARTY_RATING n'est pas livré)",
+     "debloquer": "charger les notations dans le snapshot, puis relancer le calcul d'exposition"},
+    {"id": "MATURITE",
+     "motifs": [r"\bmaturites?\b", r"\bmaturity", r"\becheances?\b", r"arrive(nt)? a (terme|echeance)",
+                r"\bexpir", r"\bremboursements? (prevus?|restants?|a venir)",
+                r"\btranches? de (duree|maturite)", r"\btime band", r"\bduree residuelle"],
+     "raison": "les tranches de maturité ne sont pas configurées (LM_EXPO_RESULT.TIME_BAND_CODE "
+               "est vide) et les dates d'échéance sont portées par les instruments (LM_INS_*), "
+               "qui ne font pas partie de cette livraison",
+     "debloquer": "ajouter les instruments à la livraison, ou configurer un jeu de tranches "
+                  "puis relancer le calcul"},
+    {"id": "BUSINESS_UNIT",
+     "motifs": [r"business units?", r"entites? operationnelles?", r"\bbu\b", r"lignes? de metier",
+                r"\bdesks?\b"],
+     "raison": "le référentiel des entités opérationnelles (LM_REF_BUSINESS_UNIT) n'est pas "
+               "configuré : BUSINESS_UNIT_CODE ne contient que des codes de portefeuille "
+               "(BANKBOOK, TRADING)",
+     "debloquer": "charger l'organigramme et la correspondance des portefeuilles, puis "
+                  "relancer le calcul"},
+    {"id": "PERTE_ATTENDUE",
+     "motifs": [r"pertes? attendues?", r"expected loss", r"\bpd\b", r"probabilites? de defaut",
+                r"\blgd\b", r"pertes? en cas de defaut"],
+     "raison": "la perte attendue (PD × LGD × EAD) n'est pas calculée : aucune probabilité de "
+               "défaut n'est renseignée (CONTINUOUS_PD_RT est vide) et aucune table livrée ne "
+               "porte de LGD",
+     "debloquer": "charger PD et LGD, et définir la formule avec l'équipe des risques"},
+    {"id": "RWA",
+     "motifs": [r"\brwa\b", r"actifs? ponderes?", r"\bponderations?\b", r"fonds propres",
+                r"exigences? (en|de) (capital|fonds)", r"risk weight", r"capital reglementaire"],
+     "raison": "Limyx mesure des expositions et leur consommation de limites ; il ne calcule ni "
+               "pondération (RWA) ni exigence de fonds propres",
+     "debloquer": "aucune dans Limyx : c'est le rôle d'un moteur réglementaire distinct"},
+    {"id": "STRESS",
+     "motifs": [r"\bstress", r"\bscenarios?\b", r"\bchocs?\b", r"\bsimul",
+                r"\bimpact d'une (baisse|hausse)", r"\bsi (la|le|les) .{0,40}(baisse|baissait|hausse|augmentait)"],
+     "raison": "c'est un scénario de stress : il faut choquer les données puis relancer toute "
+               "la chaîne de calcul (exposition, allocation, limites) dans l'application ; "
+               "l'outil est en lecture seule et aucune table livrée ne porte de résultat de stress",
+     "debloquer": "définir le scénario dans l'écran Stress testing et le lancer"},
+    {"id": "VALEUR_MARCHE",
+     "motifs": [r"valeurs? de marche", r"market value", r"\bdecotes?\b", r"\bhaircuts?\b",
+                r"valeurs? (des|de la) (suretes?|collateral|garanties?) (recues?|initiales?)"],
+     "raison": "la valeur de marché des sûretés et leur décote sont portées par LM_INS_COLLATERAL, "
+               "qui n'est pas livrée ; LM_EXPO_CRM_ALLOCATION ne donne que le montant qui couvre "
+               "effectivement une exposition",
+     "debloquer": "ajouter LM_INS_COLLATERAL à la livraison"},
+    {"id": "ENCOURS_DEVISE",
+     "motifs": [r"\bencours\b", r"\boutstanding", r"\bnominal\b",
+                r"(montant|solde) .{0,30}(dans|en) (sa|leur) devise d'origine"],
+     "raison": "l'encours en devise d'origine est porté par les tables d'instruments (LM_INS_*), "
+               "non livrées ; dans LM_EXPO_RESULT tous les montants sont déjà convertis en euros",
+     "debloquer": "ajouter les instruments (par exemple LM_INS_LOAN) à la livraison"},
+    {"id": "CARACTERISTIQUES_INSTRUMENT",
+     "motifs": [r"taux d'interet", r"\bcoupons?\b", r"date d'octroi", r"duree (du|des) (pret|credit)",
+                r"date (de debut|de fin) (du|des) (pret|credit)"],
+     "raison": "les caractéristiques des instruments (taux, durée, dates) sont dans les tables "
+               "LM_INS_*, qui ne font pas partie de cette livraison : seules les expositions "
+               "calculées sont livrées",
+     "debloquer": "ajouter les instruments à la livraison"},
+    {"id": "LIMITES",
+     # (pas « depasse(nt) » seul : « contreparties qui depassent 100 M EUR » est traitable)
+     "motifs": [r"\blimites?\b", r"\bdepassements?\b", r"\bconsommations?\b",
+                r"\bplafonds?\b", r"\bbreach", r"\bappetence"],
+     "raison": "les limites, leur consommation et leurs dépassements (tables LM_LMT_*) ne font "
+               "pas partie de cette livraison ; aucune table livrée ne porte de plafond",
+     "debloquer": "ajouter les limites et leur consommation à la livraison (périmètre « résultats »)"},
+]
+
+# Termes du domaine : une question qui n'en contient aucun est hors domaine (refus).
+LIMYX_DOMAINE = [
+    r"\bexpos", r"\bead\b", r"\brisques?\b", r"\bcontreparties?\b", r"\bcounterpart",
+    r"\bgarant", r"\bsuretes?\b", r"\bcollateral", r"\bcouver", r"\bcouvert", r"\bcredits?\b",
+    r"\bprets?\b", r"\bfacilit", r"\bderives?\b", r"\btitres?\b", r"\bcomptes?\b",
+    r"\binstruments?\b", r"\bportefeuilles?\b", r"\bpays\b", r"\bregions?\b", r"\bcontinents?\b",
+    r"\bsecteurs?\b", r"\bnace\b", r"\bdevises?\b", r"\bdollars?\b", r"\beuros?\b", r"\bchange\b",
+    r"\btaux\b", r"\bgroupes?\b", r"\bfiliales?\b", r"\bmeres?\b", r"\bentites?\b", r"\bbilan\b",
+    r"\bmontants?\b", r"\bdebiteurs?\b", r"\bsnapshot", r"\bclients?\b", r"\bbanques?\b",
+    r"\bprotections?\b", r"\bagroalimentaire", r"\bmanufactur", r"\bindustri", r"\btk_",
+    r"\bfrance\b", r"\bresiden", r"\bnettes?\b", r"\bbrutes?\b", r"\bdefaut", r"\btype",
+]
+
+RULESETS = {
+    "limyx": {"refus": LIMYX_REFUS, "hors_livraison": LIMYX_HORS_LIVRAISON,
+              "domaine": LIMYX_DOMAINE},
+}
+
+
+def rules_for(db_path) -> Optional[dict]:
+    return RULESETS.get(Path(db_path).stem.lower()) if db_path else None
+
+
+def _match(motifs: List[str], q: str) -> Optional[str]:
+    for m in motifs:
+        hit = re.search(m, q)
+        if hit:
+            return hit.group(0)
+    return None
+
+
+def check(question: str, db_path) -> Optional[Dict]:
+    """None si la question peut aller au text-to-SQL, sinon un verdict :
+    {status: 'refus' | 'hors_livraison', regle, mot, answer}."""
+    rules = rules_for(db_path)
+    if not rules:
+        return None
+    q = norm(question)
+    for r in rules["refus"]:
+        mot = _match(r["motifs"], q)
+        if mot:
+            return {"status": "refus", "regle": r["id"], "mot": mot, "answer": r["message"]}
+    for r in rules["hors_livraison"]:
+        mot = _match(r["motifs"], q)
+        if mot:
+            return {"status": "hors_livraison", "regle": r["id"], "mot": mot,
+                    "answer": f"Je ne peux pas répondre à cette question avec les données "
+                              f"livrées : {r['raison']}. Ce qui la rendrait traitable : "
+                              f"{r['debloquer']}."}
+    if not _match(rules["domaine"], q):
+        return {"status": "refus", "regle": "HORS_DOMAINE", "mot": "",
+                "answer": "Je ne peux pas répondre : la question ne porte sur aucune notion de "
+                          "la base (exposition, contreparties, sûretés, garanties, pays, "
+                          "secteurs, devises...)."}
+    return None
+
+
+def prompt_section(db_path) -> str:
+    """Section du prompt : notions absentes de la livraison (filet de securite si la garde
+    n'a pas reconnu la formulation)."""
+    rules = rules_for(db_path)
+    if not rules:
+        return ""
+    lignes = "\n".join(f"- {r['id'].replace('_', ' ').lower()} : {r['raison']}"
+                       for r in rules["hors_livraison"])
+    return ("【Hors livraison】 Ces notions NE sont PAS dans la base. Si la question en a "
+            "besoin, réponds SELECT 'HORS_BASE' AS erreur; et ne les remplace JAMAIS par une "
+            "colonne qui ressemble (COMPUTED_DT n'est pas une échéance, ALLOCATED_AMT n'est pas "
+            "une valeur de marché, BUSINESS_UNIT_CODE n'est pas une entité) :\n" + lignes + "\n\n")
+
+
+def explain_hors_base(question: str, db_path) -> str:
+    """Message quand le MODELE a repondu HORS_BASE : raison connue si un motif correspond."""
+    rules = rules_for(db_path)
+    if rules:
+        q = norm(question)
+        for r in rules["hors_livraison"]:
+            if _match(r["motifs"], q):
+                return (f"Je ne peux pas répondre avec les données livrées : {r['raison']}. "
+                        f"Ce qui la rendrait traitable : {r['debloquer']}.")
+    return ("Je ne peux pas répondre : les tables livrées ne contiennent pas l'information "
+            "demandée, et je ne la remplace pas par une colonne qui lui ressemble.")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import config  # noqa: E402  (chemin de la base par defaut)
+    v = check(" ".join(sys.argv[1:]), config.RISKOVER_DB_PATH)
+    print(v or "OK : la question passe au text-to-SQL")

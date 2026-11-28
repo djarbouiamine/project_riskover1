@@ -1,8 +1,8 @@
 """
 schema_linking.py - Pour les GRANDES bases : choisir les tables utiles et retrouver les valeurs.
 
-Probleme : une base de 100 tables decrite en entier fait ~22 000 tokens. C'est trop long pour
-le modele (le prompt est coupe) et il confond les tables qui se ressemblent.
+Probleme : une base decrite en entier donne un prompt long, et le modele confond les tables
+qui se ressemblent (Limyx : 12 tables, plusieurs referentiels proches).
 
 Solution en 2 outils, executes AVANT d'appeler le modele SQL :
 
@@ -19,11 +19,11 @@ Solution en 2 outils, executes AVANT d'appeler le modele SQL :
    - Lit les valeurs distinctes des colonnes texte (localites, raisons sociales, libelles...).
    - Cherche dans la question des groupes de mots (n-grammes) egaux ou tres proches d'une
      valeur reelle (normalisation + distance de chaine : gere les fautes de frappe et les
-     pluriels). Ex. « credits immobiliers » -> 'Crédit immobilier' (REF_PRODUIT_CRD.LB_PROD).
+     pluriels). Ex. « dollar americain » -> 'US Dollar' (LM_REF_CURRENCY.CURRENCY_NAME).
    - Les valeurs trouvees sont donnees au modele, et leurs tables sont ajoutees.
 
 Usage direct (depuis rag_bancaire) :
-    python src/schema_linking.py "credits en contentieu a kairouan"
+    python src/schema_linking.py "exposition nette en dollar americain"
     python src/schema_linking.py --db autre_base.db "ma question"
 """
 import difflib
@@ -54,7 +54,7 @@ plus moins tres entre depuis avant apres ont-ils chaque the of and in for
 
 
 # Tables techniques : copies historiques / archives / chargement / temporaires.
-# A adapter aux conventions de nommage de la vraie base RisKover.
+# Conventions de nommage de la base Limyx (et variantes courantes).
 TECH_TABLE = re.compile(r"(_HIST|_ARCH|_OLD|_BKP)$|^(STG|TMP|BKP)_", re.I)
 TECH_WORDS = ("histor", "archiv", "staging", "tempor", "snapshot", "photo")
 

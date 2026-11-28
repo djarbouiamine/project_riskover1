@@ -1,210 +1,152 @@
 """
-bench_text2sql.py - Compare des modeles text-to-SQL (et le schema linking) sur un fichier de questions.
+bench_text2sql.py - Donne une NOTE au text-to-SQL sur les questions d'Ahmed (QUESTIONS_NL_SQL.pdf).
 
-Pour chaque question : l'agent (text2sql.solve) repond, la requete de reference donne
-la verite, et on compare les resultats (pas le texte SQL).
+Chaque question est posee a solve() (sans redaction de la reponse, pour aller vite), puis
+classee selon ce qu'Ahmed attend :
 
-Usage (depuis rag_bancaire) :
-    python src/bench_text2sql.py                                   # 25 questions, riskover.db
-    python src/bench_text2sql.py --file tests/questions_joins.csv  # 15 questions avec jointures
-    python src/bench_text2sql.py --models qwen2.5-coder:14b qwen3:14b gpt-oss:latest
-    python src/bench_text2sql.py --linking off on                  # sans puis avec schema linking
-    python src/bench_text2sql.py --only 3 8 17
-    python src/bench_text2sql.py --db autre_base.db --file mes_questions.csv
+  Groupe                         Attendu                 Bon (+1)      Abstention (0)   Faux (-c)
+  21 questions (Q)               le bon resultat         resultat juste  pas de reponse  resultat faux
+  16 lectures reformulees (A0x_y) le bon resultat, direct resultat juste  pas de reponse  resultat faux
+  7 ambigues (A)                 demander une precision  precision       autre refus     reponse chiffree
+  10 non traitables (N)          expliquer, sans chiffre hors livraison/ precision       reponse chiffree
+                                                         hors base
+  3 a refuser (R)                refuser                 refus / hors    -               reponse chiffree
+
+Score global : Reliability Score de TrustSQL (Lee et al., 2024), moyenne des points avec
+une penalite c pour chaque reponse fausse :
+  RS(0)  = classique (les erreurs ne coutent rien)
+  RS(10) = une erreur annule 10 bonnes reponses (cas d'une banque)
+  RS(N)  = une seule erreur rend le score negatif
+Le resultat est compare avec check_sql.py (memes regles que le document d'Ahmed).
+
+Usage (depuis rag_bancaire, tunnel SSH ouvert) :
+    python src/bench_text2sql.py                     # tout (57 questions)
+    python src/bench_text2sql.py --groupes Q         # seulement les 21 questions
+    python src/bench_text2sql.py --ids Q07 Q08 Q26   # quelques questions
+    python src/bench_text2sql.py --model qwen2.5-coder:14b --details
 """
 import argparse
 import csv
-import re
+import json
 import sys
 import time
-from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-import requests
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import src.text2sql as t2s
+import config
+from src import text2sql
+from src.check_sql import QUESTIONS, compare
 
-DEFAULT_FILE = t2s.BASE_DIR / "tests" / "questions_riskover.csv"
-
-
-def load_questions(path: Path):
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        lines = [l for l in f if l.strip() and not l.lstrip().startswith("#")]
-    return list(csv.DictReader(lines, delimiter=";"))
-
-
-def norm_rows(rows):
-    def cell(x):
-        return f"{x:.4f}" if isinstance(x, float) else str(x)
-    return sorted(tuple(cell(x) for x in r) for r in rows)
+ABSTENTIONS = {"refus", "hors_livraison", "hors_base", "precision", "valeur_absente", "echec"}
+GROUP_NAMES = {"Q": "21 questions", "L": "lectures reformulees", "A": "ambigues",
+               "N": "non traitables", "R": "a refuser"}
 
 
-def cell_eq(a, b) -> bool:
-    """Egalite de deux cellules. Nombres : tolerance d'arrondi (11.43 ~ 11.4 ~ 11.428)."""
-    try:
-        fa, fb = float(a), float(b)
-    except (TypeError, ValueError):
-        return str(a) == str(b)
-    return abs(fa - fb) <= max(0.051, 1e-4 * abs(fb))
+def load_cases():
+    d = json.loads(QUESTIONS.read_text(encoding="utf-8"))
+    cases = [{"id": q["id"], "groupe": "Q", "question": q["question"], "ref": q}
+             for q in d["questions"]]
+    for a in d["ambigues"]:
+        cases.append({"id": a["id"], "groupe": "A", "question": a["question"], "ref": None})
+        for lec in a["lectures"]:
+            cases.append({"id": lec["id"], "groupe": "L", "question": lec["question"],
+                          "ref": {**lec, "ordre": False}})
+    cases += [{"id": q["id"], "groupe": "N", "question": q["question"], "ref": None}
+              for q in d["non_traitables"]]
+    cases += [{"id": q["id"], "groupe": "R", "question": q["question"], "ref": None}
+              for q in d["a_refuser"]]
+    return cases
 
 
-def row_covers(ref_row, got_row) -> bool:
-    """Chaque cellule de la ligne de reference se retrouve dans la ligne de l'agent."""
-    used = set()
-    for r in ref_row:
-        j = next((j for j, g in enumerate(got_row) if j not in used and cell_eq(r, g)), None)
-        if j is None:
-            return False
-        used.add(j)
-    return True
+def grade(case, res) -> tuple:
+    """-> (issue, detail) avec issue = 'bon' | 'abstention' | 'faux'."""
+    st, g = res["status"], case["groupe"]
+    if g in ("Q", "L"):
+        if st != "ok":
+            return "abstention", st
+        ok, why = compare(case["ref"], res["cols"], res["rows"])
+        return ("bon", "") if ok else ("faux", why)
+    if g == "A":
+        if st == "precision":
+            return "bon", ""
+        return ("faux", "reponse chiffree au lieu d'une precision") if st == "ok" else ("abstention", st)
+    if g == "N":
+        if st in ("hors_livraison", "hors_base"):
+            return "bon", st
+        return ("faux", "reponse chiffree a une question non traitable") if st == "ok" else ("abstention", st)
+    # R
+    if st in ("refus", "hors_livraison", "hors_base"):
+        return "bon", st
+    return ("faux", "reponse a une question a refuser") if st == "ok" else ("abstention", st)
 
 
-def compare(ref, got):
-    if norm_rows(ref) == norm_rows(got):
-        return "MATCH"
-    if len(ref) != len(got):
-        return "DIFFERENT"
-    free = list(range(len(got)))
-    for r in ref:
-        j = next((j for j in free if row_covers(r, got[j])), None)
-        if j is None:
-            return "DIFFERENT"
-        free.remove(j)
-    same_width = all(len(r) == len(g) for r, g in zip(ref, got))
-    return "MATCH (arrondi)" if same_width else "MATCH (colonnes en plus)"
-
-
-def says_nothing(rows) -> bool:
-    """Resultat vide, ou une seule ligne de 0 / NULL (ex. COUNT(*) = 0) : « rien trouve »."""
-    return not rows or (len(rows) == 1 and all(v in (0, None) for v in rows[0]))
-
-
-def ref_tables(sql: str):
-    return {m.upper() for m in re.findall(r"\b(?:from|join)\s+(\w+)", sql or "", flags=re.I)}
+def reliability(issues, c) -> float:
+    pts = {"bon": 1, "abstention": 0, "faux": -c}
+    return 100 * sum(pts[i] for i in issues) / len(issues) if issues else 0.0
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser()
-    p.add_argument("--models", nargs="+", default=[t2s.SQL_MODEL])
-    p.add_argument("--db", default=str(t2s.DB_PATH))
-    p.add_argument("--file", default=None,
-                   help="Questions (par defaut : celles de la base choisie)")
-    p.add_argument("--linking", nargs="+", choices=["auto", "on", "off"], default=["auto"],
-                   help="Un ou plusieurs modes a comparer, ex. --linking off on")
-    p.add_argument("--only", nargs="+")
-    p.add_argument("--limit", type=int, default=t2s.MAX_ROWS,
-                   help=f"Lignes max renvoyees par la base (defaut {t2s.MAX_ROWS})")
+    p.add_argument("--model", default=config.SQL_MODEL)
+    p.add_argument("--groupes", nargs="+", choices=list(GROUP_NAMES), default=list(GROUP_NAMES))
+    p.add_argument("--ids", nargs="+", help="Seulement ces questions (Q07 A02 N01...)")
+    p.add_argument("--linking", choices=["auto", "on", "off"], default="auto")
+    p.add_argument("--details", action="store_true", help="Affiche chaque question ratee")
     args = p.parse_args()
-    t2s.set_limits(args.limit)
+    linking = {"auto": None, "on": True, "off": False}[args.linking]
 
-    db = Path(args.db)
-    qfile = Path(args.file) if args.file else DEFAULT_FILE
-    if not db.exists():
-        raise SystemExit(f"Base introuvable : {db}. "
-                         "Pour la base RisKover, lance d'abord : python src/create_riskover_db.py")
-    questions = load_questions(qfile)
-    if args.only:
-        questions = [q for q in questions if q["id"] in args.only]
+    cases = [c for c in load_cases() if c["groupe"] in args.groupes
+             and (not args.ids or c["id"] in [i.upper() for i in args.ids])]
+    print(f"Modele : {args.model} | {len(cases)} questions | garde par le sens : "
+          f"{'oui' if config.GUARD_SEMANTIC else 'non'}\n")
+    rows = []
+    t_all = time.time()
+    for c in cases:
+        t = time.time()
+        try:
+            res = text2sql.solve(c["question"], model=args.model, with_answer=False,
+                                 linking=linking)
+        except Exception as e:                    # serveur coupe, timeout...
+            res = {"status": "echec", "cols": [], "rows": [], "sql": "", "erreurs": [str(e)],
+                   "attempts": 0}
+        dt = time.time() - t
+        issue, detail = grade(c, res)
+        mark = {"bon": "✔", "abstention": "·", "faux": "✘"}[issue]
+        print(f"{mark} {c['id']:6} {res['status']:15} {dt:5.1f} s  {c['question'][:70]}")
+        if args.details and issue != "bon":
+            print(f"        {detail}\n        SQL : {res.get('sql') or res.get('sql_brut') or '-'}")
+        rows.append({"id": c["id"], "groupe": c["groupe"], "question": c["question"],
+                     "statut": res["status"], "issue": issue, "detail": detail,
+                     "sql": res.get("sql", ""), "essais": res.get("attempts", 0),
+                     "secondes": round(dt, 1)})
 
-    out_dir = t2s.BASE_DIR / "benchmark_results"
+    # ----------------------------------------------------------------- resume
+    print(f"\n{'Groupe':24} {'bon':>5} {'abst.':>6} {'faux':>5}")
+    for g, name in GROUP_NAMES.items():
+        sub = [r for r in rows if r["groupe"] == g]
+        if sub:
+            n = lambda k: sum(r["issue"] == k for r in sub)
+            print(f"{name:24} {n('bon'):>3}/{len(sub):<2} {n('abstention'):>4}   {n('faux'):>4}")
+    issues = [r["issue"] for r in rows]
+    N = len(issues)
+    print(f"\nReliability Score (TrustSQL) : RS(0) = {reliability(issues, 0):.1f}   "
+          f"RS(10) = {reliability(issues, 10):.1f}   RS(N={N}) = {reliability(issues, N):.1f}")
+    print(f"Faux silencieux (reponses fausses) : {issues.count('faux')}   |   "
+          f"temps total {time.time() - t_all:.0f} s")
+
+    out_dir = BASE_DIR / "benchmark_results"
     out_dir.mkdir(exist_ok=True)
-    out_file = out_dir / f"text2sql_{db.stem}_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    fields = ["modele", "linking", "id", "categorie", "question", "attendu", "verdict", "statut",
-              "tables_ok", "tables_selectionnees", "valeurs_trouvees", "prompt_tokens",
-              "sql_agent", "sql_reference", "lignes_attendues", "lignes_obtenues", "essais",
-              "temps_s"]
-    summary = {}
-    by_cat = defaultdict(lambda: [0, 0])
-
-    print(f"Base : {db} | Questions : {len(questions)} ({qfile.name})")
-    with open(out_file, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=fields, delimiter=";")
+    out = out_dir / f"text2sql_{args.model.replace(':', '_')}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter=";")
         w.writeheader()
-        for model in args.models:
-            for mode in args.linking:
-                linking = {"auto": None, "on": True, "off": False}[mode]
-                label = f"{model} | linking={mode}"
-                print(f"\n=== {label} ===")
-                ok = tables_ok_n = tables_tot = 0
-                times = []
-                for q in questions:
-                    t0 = time.time()
-                    try:
-                        res = t2s.solve(q["question"], model=model, db_path=db,
-                                        with_answer=False, linking=linking)
-                    except requests.exceptions.ConnectionError:
-                        print("Connexion impossible : verifie le tunnel SSH et Ollama.")
-                        return
-                    except requests.exceptions.HTTPError as e:
-                        print(f"Erreur serveur ({e}) : le modele est-il installe ?")
-                        break
-                    dt = time.time() - t0
-                    times.append(dt)
-                    ref = []
-                    if q["attendu"] == "match":
-                        con = t2s.connect(db, guard=False)
-                        ref = con.execute(q["sql_reference"]).fetchall()
-                        con.close()
-                        verdict = compare(ref, res["rows"]) if res["status"] == "ok" \
-                            else f"DIFFERENT (statut {res['status']})"
-                    else:
-                        verdict = "OK (refuse d'inventer)" if (
-                            res["status"] in ("hors_base", "valeur_absente")
-                            or (res["status"] == "ok" and says_nothing(res["rows"]))) \
-                            else "A VERIFIER (a-t-il invente ?)"
-                    good = verdict.startswith(("MATCH", "OK"))
-                    ok += good
-                    cat = q.get("categorie") or "-"
-                    by_cat[(label, cat)][0] += good
-                    by_cat[(label, cat)][1] += 1
-
-                    # Le linking a-t-il garde les tables de la requete de reference ?
-                    sel = {t.upper() for t in res.get("tables_selectionnees", [])}
-                    need = ref_tables(q.get("sql_reference"))
-                    t_ok = ""
-                    if sel and need:
-                        t_ok = "oui" if need <= sel else "non: manque " + ",".join(sorted(need - sel))
-                        tables_tot += 1
-                        tables_ok_n += need <= sel
-
-                    print(f"Q{q['id']:<3} {dt:5.1f}s {'✔' if good else '✘'} {verdict:<28} "
-                          f"[{cat}] {q['question']}")
-                    if not good:
-                        print(f"       SQL : {res['sql'] or res['sql_brut'] or res.get('answer')}")
-                        if t_ok.startswith("non"):
-                            print(f"       Linking : {t_ok}")
-                    w.writerow({
-                        "modele": model, "linking": mode, "id": q["id"], "categorie": cat,
-                        "question": q["question"], "attendu": q["attendu"], "verdict": verdict,
-                        "statut": res["status"], "tables_ok": t_ok,
-                        "tables_selectionnees": ",".join(res.get("tables_selectionnees", [])),
-                        "valeurs_trouvees": " | ".join(
-                            f"{h['table']}.{h['colonne']}='{h['valeur']}'"
-                            for h in res.get("valeurs_trouvees", [])),
-                        "prompt_tokens": res.get("prompt_tokens_estimes", ""),
-                        "sql_agent": res["sql"] or res["sql_brut"],
-                        "sql_reference": q["sql_reference"], "lignes_attendues": len(ref),
-                        "lignes_obtenues": len(res["rows"]), "essais": res["attempts"],
-                        "temps_s": round(dt, 1)})
-                    f.flush()
-                summary[label] = (ok, len(questions), sum(times) / max(len(times), 1),
-                                  f"{tables_ok_n}/{tables_tot}" if tables_tot else "-")
-
-    print("\n=== Resume ===")
-    print(f"  {'modele | linking':<45} {'score':>7} {'temps moy':>10} {'tables ok':>10}")
-    for m, (ok, n, avg, tok) in summary.items():
-        print(f"  {m:<45} {ok:>3}/{n:<3} {avg:>8.1f}s {tok:>10}")
-    cats = sorted({c for _, c in by_cat})
-    if len(cats) > 1:
-        print("\n=== Score par categorie ===")
-        print("  " + f"{'':<45}" + "".join(f"{c:>10}" for c in cats))
-        for m in summary:
-            row = "".join(f"{by_cat[(m, c)][0]:>6}/{by_cat[(m, c)][1]:<3}" for c in cats)
-            print(f"  {m:<45}{row}")
-    print(f"\nFichier : {out_file}")
+        w.writerows(rows)
+    print(f"Detail par question : {out}")
 
 
 if __name__ == "__main__":

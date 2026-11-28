@@ -16,13 +16,12 @@ Chaine :
 
 norm(x) est une fonction Python enregistree dans SQLite :
     norm('  SANTÉ ') == norm('sante') == 'sante'
-Donc norm(c.secteur) = norm('SANTE') trouve 'Santé', et norm(c.client_id) = norm('cli_009')
-trouve 'CLI_009'.
+Donc norm(e.COUNTERPARTY_CODE) = norm('tk_cp00019') trouve 'TK_CP00019'.
 
 Usage (depuis rag_bancaire) :
-    python src/text2sql.py "Combien de clients a SFAX ?"
+    python src/text2sql.py "Combien de contreparties actives compte le portefeuille ?"
     python src/text2sql.py --model qwen2.5-coder:14b
-    python src/text2sql.py --show-prompt "Quels credits sont en retard ?"
+    python src/text2sql.py --show-prompt "Quels taux de change sont utilises ?"
     python src/text2sql.py --no-answer "..."   (sans redaction de la reponse en francais)
 """
 import argparse
@@ -42,8 +41,12 @@ if str(BASE_DIR) not in sys.path:
 
 try:
     from src.mschema import DbSchema
+    from src import guard, semantic_guard, ambiguity
 except ImportError:  # lancement direct depuis src/
     from mschema import DbSchema
+    import guard
+    import semantic_guard
+    import ambiguity
 
 import config
 
@@ -122,23 +125,53 @@ RULES = """\
 7. Question impossible → SELECT 'HORS_BASE' AS erreur;"""
 
 EXAMPLES = """\
-(exemples sur une petite base clients / credits / garanties : adapte-les aux tables du schéma)
-Question : Combien de clients à SFAX ?
+Question : Combien de devises sont marquées comme majeures ?
 ```sql
-SELECT COUNT(c.client_id) AS nb_clients FROM clients AS c WHERE norm(c.ville) = norm('Sfax') LIMIT 200;
+SELECT COUNT(cu.CURRENCY_CODE) AS nb_devises FROM LM_REF_CURRENCY AS cu WHERE cu.IS_MAJOR_CCY_FLAG = 1 LIMIT 200;
 ```
-Question : crédits du client cli_007 avec leur garantie
+Question : lignes d'exposition de la contrepartie tk_cp00019 avec le nom de leur devise
 ```sql
-SELECT cr.credit_id, cr.type_credit, cr.montant, g.type_garantie, g.valeur FROM credits AS cr LEFT JOIN garanties AS g ON g.credit_id = cr.credit_id WHERE norm(cr.client_id) = norm('CLI_007') LIMIT 200;
+SELECT e.INSTRUMENT_TYPE_CD, e.EAD_AMT, cu.CURRENCY_NAME FROM LM_EXPO_RESULT AS e LEFT JOIN LM_REF_CURRENCY AS cu ON cu.CURRENCY_CODE = e.CURRENCY_CODE WHERE norm(e.COUNTERPARTY_CODE) = norm('TK_CP00019') LIMIT 200;
 ```
-Question : Quel est le chiffre d'affaires des clients ?
+Question : Quel est le salaire moyen des employés ?
 ```sql
 SELECT 'HORS_BASE' AS erreur;
 ```"""
 
 
+# Gabarit d'entrainement de XiYanSQL-QwenCoder (fiche Hugging Face, version chinoise) :
+# question au debut ET a la fin, M-Schema, « 参考信息 » = informations de reference,
+# prompt termine par ```sql. Utilise automatiquement si le nom du modele contient « xiyan ».
+XIYAN_TEMPLATE = (
+    "你是一名{dialect}专家，现在需要阅读并理解下面的【数据库schema】描述，以及可能用到的"
+    "【参考信息】，并运用{dialect}知识生成sql语句回答【用户问题】。\n"
+    "【用户问题】\n{question}\n\n"
+    "【数据库schema】\n{db_schema}\n\n"
+    "【参考信息】\n{evidence}\n\n"
+    "【用户问题】\n{question}\n\n"
+    "```sql")
+
+
+def build_prompt_xiyan(question: str, mschema: str, dialect: str = "SQLite",
+                       values: Optional[List[Dict]] = None, hors_livraison: str = "") -> str:
+    """Meme contenu que build_prompt (regles, hors livraison, valeurs trouvees), range dans
+    le format d'origine de XiYan : tout ce qui n'est pas le schema va dans 【参考信息】."""
+    evidence = [RULES.replace("LIMIT 200", f"LIMIT {MAX_ROWS}"),
+                "norm() existe dans la base : minuscules + sans accents, pour COMPARER seulement."]
+    if hors_livraison:
+        evidence.append(hors_livraison.strip())
+    if values:
+        evidence.append("Valeurs réelles trouvées : " + "; ".join(
+            f"{v['table']}.{v['colonne']} = '{v['valeur']}'" for v in values))
+    return XIYAN_TEMPLATE.format(dialect=dialect, question=question, db_schema=mschema,
+                                 evidence="\n".join(evidence))
+
+
 def build_prompt(question: str, mschema: str, dialect: str = "SQLite",
-                 values: Optional[List[Dict]] = None) -> str:
+                 values: Optional[List[Dict]] = None, hors_livraison: str = "",
+                 model: str = "") -> str:
+    if "xiyan" in (model or "").lower():
+        return build_prompt_xiyan(question, mschema, dialect, values, hors_livraison)
     found = ""
     if values:
         found = ("【Valeurs trouvées dans la base】 (valeurs réelles proches des mots de la "
@@ -157,11 +190,11 @@ def build_prompt(question: str, mschema: str, dialect: str = "SQLite",
         "Utilise-la seulement pour COMPARER (WHERE, ON, HAVING), jamais sur les colonnes "
         "affichées après SELECT : les valeurs doivent rester telles qu'en base.\n"
         "- Ajoute seulement les filtres demandés dans la question, n'en invente pas.\n"
-        "- Quand tu listes des entités (clients, entreprises...) après une jointure, utilise "
+        "- Quand tu listes des entités (contreparties, instruments...) après une jointure, utilise "
         "SELECT DISTINCT pour ne pas les répéter.\n"
         "- « aucun », « sans », « non lié », « vide » sur une colonne : utilise IS NULL "
         "(pas = '').\n"
-        "- « jamais », « aucun(e) » portant sur une AUTRE table (ex. clients sans incident) : "
+        "- « jamais », « aucun(e) » portant sur une AUTRE table (ex. instruments sans sûreté) : "
         "utilise NOT EXISTS (SELECT 1 FROM ... WHERE ...), pas LEFT JOIN ... IS NULL.\n"
         "- Dans les regroupements et les sous-requêtes MAX/MIN, exclus les lignes où la clé "
         "de regroupement est NULL (WHERE colonne IS NOT NULL).\n"
@@ -172,6 +205,7 @@ def build_prompt(question: str, mschema: str, dialect: str = "SQLite",
         "- Les dates sont du texte AAAA-MM-JJ ; utilise strftime() ou des comparaisons de texte.\n\n"
         f"【Exemples】\n{examples}\n\n"
         f"【Schéma de la base】\n{mschema}\n\n"
+        f"{hors_livraison}"
         f"{found}"
         f"【Question】\n{question}\n"
     )
@@ -185,6 +219,10 @@ def extract_sql(text: str) -> str:
     m = re.search(r"```(?:sql|sqlite)?\s*(.*?)```", text, flags=re.S | re.I)
     if m:
         text = m.group(1)
+    else:
+        # Prompt termine par ```sql (gabarit XiYan) : la reponse commence directement par le
+        # SQL et ne contient que le ``` de FERMETURE -> on coupe a cet endroit
+        text = text.split("```", 1)[0]
     m = re.search(r"\b(with|select)\b.*", text, flags=re.S | re.I)
     sql = (m.group(0) if m else text).strip()
     return sql.rstrip().rstrip(";").strip()
@@ -390,6 +428,28 @@ def hides_ties(question: str, sql: str) -> bool:
     return bool(re.search(r"\border\s+by\b[^;]*\blimit\s+1\s*$", _mask_strings(sql), re.I))
 
 
+def _allowed_values(col: str, sql: str, schema: DbSchema) -> List[str]:
+    """Valeurs possibles de la colonne DANS SA TABLE (retrouvee par l'alias de la requete).
+    Une meme colonne peut exister dans plusieurs tables avec des valeurs differentes
+    (Limyx : LM_REF_LEGAL_ENTITY.COUNTERPARTY_CODE a 3 valeurs, LM_EXPO_RESULT en a 10 000).
+    Sans table certaine, on ne verifie pas (liste vide) : mieux vaut ne rien bloquer."""
+    alias = _aliases(sql)
+    examples = {k.lower(): v for k, v in schema.examples.items()}
+    if "." in col:
+        a, c = col.split(".", 1)
+        tables = [alias[a.lower()]] if a.lower() in alias else []
+    else:
+        c = col
+        tables = [t for t in set(alias.values())
+                  if any(n.lower() == c.lower() for n, _, _ in schema.columns.get(t, []))]
+    if not tables:
+        return []
+    lists = [examples.get(f"{t}.{c}".lower()) for t in tables]
+    if any(lst is None for lst in lists):     # une des tables n'a pas de liste fermee
+        return []
+    return [v for lst in lists for v in lst]
+
+
 def find_unknown_values(sql: str, schema: DbSchema) -> List[Dict]:
     """Regle 3 : chaque valeur comparee a une colonne avec Examples doit exister dans la liste."""
     pairs: List[Tuple[str, str]] = []
@@ -404,7 +464,7 @@ def find_unknown_values(sql: str, schema: DbSchema) -> List[Dict]:
     unknown = []
     for col, lit in pairs:
         value = lit[1:-1].replace("''", "'")
-        allowed = schema.examples_for_column(col)
+        allowed = _allowed_values(col, sql, schema)
         if allowed and norm(value) not in {norm(a) for a in allowed}:
             unknown.append({"colonne": col.split(".")[-1], "valeur": value,
                             "valeurs_possibles": allowed})
@@ -503,6 +563,9 @@ def solve(question: str, model: str = None, db_path: Path = None,
               valeurs trouvees dans la question sont envoyees au modele.
 
     status : 'ok'             requete executee (rows peut etre vide)
+             'precision'      question ambigue : res['lectures'] = questions reformulees
+             'refus'          garde d'entree : question refusee, SANS appel au modele
+             'hors_livraison' garde d'entree : notion absente de la livraison, SANS appel
              'hors_base'      le modele dit que la base ne peut pas repondre (regle 7)
              'valeur_absente' une valeur demandee n'existe pas dans la base
              'echec'          aucune requete valide apres les corrections
@@ -520,6 +583,29 @@ def solve(question: str, model: str = None, db_path: Path = None,
            "cols": [], "rows": [], "answer": "", "attempts": 0, "erreurs": [],
            "tables_selectionnees": [], "valeurs_trouvees": []}
 
+    # Garde d'entree, AVANT tout appel au modele :
+    #   1. mots-cles (guard.py) : refus + notions hors livraison connues
+    #   2. sens (semantic_guard.py) : rattrape les synonymes ; sautee si serveur coupe
+    verdict = guard.check(question, db_path)
+    if not verdict and config.GUARD_SEMANTIC:
+        verdict = semantic_guard.check(question, db_path, embed_fn)
+    if verdict:
+        log(f"[Garde] {verdict['status']} ({verdict['regle']}, mot : '{verdict['mot']}')")
+        log_query(f"-- {question}", f"{verdict['status'].upper()} ({verdict['regle']})")
+        res.update(status=verdict["status"], regle=verdict["regle"], answer=verdict["answer"])
+        return res
+
+    # Question ambigue : on demande une precision au lieu de choisir une lecture en silence
+    amb = ambiguity.detect(question, db_path, llm=llm,
+                           schema_text=schema.to_mschema() if config.AMBIGUITY_LLM else "")
+    if amb:
+        log(f"[Precision] {amb['regle']} : {amb['question_a_poser']}")
+        log_query(f"-- {question}", f"PRECISION ({amb['regle']})")
+        res.update(status="precision", regle=amb["regle"], answer=amb["answer"],
+                   question_a_poser=amb["question_a_poser"], lectures=amb["lectures"])
+        return res
+    hors_livraison = guard.prompt_section(db_path)
+
     use_linking = linking if linking is not None else \
         len(schema.tables) >= config.LINKING_MIN_TABLES
     if use_linking:
@@ -530,9 +616,11 @@ def solve(question: str, model: str = None, db_path: Path = None,
         log(f"[Linking] tables : {tables}")
         for h in hits:
             log(f"[Valeur] {h['table']}.{h['colonne']} = '{h['valeur']}' <- '{h['texte_question']}'")
-        prompt = build_prompt(question, schema.to_mschema(tables), values=hits)
+        prompt = build_prompt(question, schema.to_mschema(tables), values=hits,
+                              hors_livraison=hors_livraison, model=model)
     else:
-        prompt = build_prompt(question, schema.to_mschema())
+        prompt = build_prompt(question, schema.to_mschema(), hors_livraison=hors_livraison,
+                              model=model)
     res["prompt_tokens_estimes"] = len(prompt) // 3
     messages = [{"role": "user", "content": prompt}]
     values_feedback_done = empty_feedback_done = False
@@ -555,7 +643,7 @@ def solve(question: str, model: str = None, db_path: Path = None,
         if is_hors_base(sql):
             log_query(sql, "HORS_BASE")
             res.update(status="hors_base", sql=sql,
-                       answer=f"Cette information n'existe pas dans la base {schema.db_id}.")
+                       answer=guard.explain_hors_base(question, db_path))
             return res
 
         ok, msg = validate_sql(sql)
@@ -696,12 +784,36 @@ def main():
     for q in questions:
         r = solve(q, model=args.model, db_path=db, with_answer=not args.no_answer,
                   verbose=True, linking=linking)
-        if args.show_prompt:
+        if args.show_prompt and "prompt_tokens_estimes" in r:
             print(f"[Prompt ~{r['prompt_tokens_estimes']} tokens]")
         print(f"[Statut] {r['status']}")
         if r["answer"]:
             print(f"[Reponse] {r['answer']}")
+        # Question ambigue : l'analyste choisit une lecture, puis on repond a la question
+        # reformulee (complete en elle-meme, aucune memoire de conversation necessaire)
+        while r["status"] == "precision" and sys.stdin.isatty():
+            choix = input("Votre choix (numéro, ou réponse libre ; vide pour passer) : ").strip()
+            if not choix:
+                break
+            if choix.isdigit() and 1 <= int(choix) <= len(r["lectures"]):
+                q2 = r["lectures"][int(choix) - 1]["question"]
+            else:                      # reponse en texte libre -> le LLM reecrit la question
+                q2 = ambiguity.rewrite(r["question"], r["question_a_poser"], choix, ask_llm)
+            print(f"\n[Question reformulee] {q2}")
+            r = solve(q2, model=args.model, db_path=db, with_answer=not args.no_answer,
+                      verbose=True, linking=linking)
+            print(f"[Statut] {r['status']}")
+            if r["answer"]:
+                print(f"[Reponse] {r['answer']}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except requests.exceptions.ConnectionError:
+        print(f"\n[Erreur] Serveur Ollama injoignable ({OLLAMA_URL}).\n"
+              "Le tunnel SSH vers le GPU de SUP'COM est-il ouvert ? Ouvre-le dans un autre "
+              "terminal (laisse-le ouvert), puis relance la question.")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

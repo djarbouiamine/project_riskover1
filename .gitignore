@@ -4,7 +4,7 @@ __pycache__/
 .venv/
 venv/
 
-# Base SQLite generee (se recree avec : python src/create_riskover_db.py)
+# Base SQLite generee (se recree avec : python src/load_limyx.py)
 db/*.db
 db/*.db-journal
 
@@ -14,8 +14,7 @@ data/
 # Journal d'audit local (peut contenir des questions d'analystes)
 logs/
 
-# Questions enregistrees avec compare_sql.py et resultats de benchmark (locaux)
-tests/mes_questions.csv
+# Resultats de benchmark (locaux)
 benchmark_results/
 
 # Documents du projet tutore (confidentiels, RisKover) : jamais sur GitHub
@@ -29,3 +28,10 @@ projet_tutore*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Dictionnaire genere depuis MODELE_BASE.xlsx (diffusion restreinte RisKover)
+db/*.docs.json
+
+# Mes requetes SQL (modeles recrees par check_sql.py) et fiche PDF generee : locaux
+mes_requetes/
+docs/

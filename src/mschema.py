@@ -3,16 +3,16 @@ mschema.py - Genere la description de la base au format M-Schema (format XiYan-S
 
 Exemple de sortie :
 
-    【DB_ID】 riskover
+    【DB_ID】 limyx
     【Schema】
-    # Table: clients, clients de la banque (pseudonymises)
+    # Table: LM_MKT_FX_RATE, Taux de change du jour, d'une devise source vers une devise cible.
     [
-    (client_id:TEXT, Primary Key, identifiant du client, format CLI_001),
-    (secteur:TEXT, secteur d'activite, Examples: [BTP, Commerce, Finance]),
+    (FROM_CURRENCY_CODE:TEXT, Primary Key, Source currency of the rate.),
+    (RATE_TYPE_CD:TEXT, Examples: [SPOT]),
     ...
     ]
     【Foreign keys】
-    clients.entreprise_id=entreprises.entreprise_id
+    LM_EXPO_RESULT.CURRENCY_CODE=LM_REF_CURRENCY.CURRENCY_CODE
 
 Regles :
   - Les colonnes TEXT avec peu de valeurs distinctes (<= MAX_EXAMPLES) recoivent
@@ -28,76 +28,13 @@ from typing import Dict, List, Set, Tuple
 
 MAX_EXAMPLES = 20
 
-# Descriptions metier des tables et colonnes (lues par le modele).
-TABLE_DOCS: Dict[str, str] = {
-    "entreprises": "entreprises clientes ou liees a un client",
-    "clients": "clients de la banque (pseudonymises, aucune donnee nominative)",
-    "credits": "credits accordes aux clients",
-    "garanties": "garanties (suretes) adossees a un credit",
-    "covenants": "covenants financiers suivis par trimestre pour un credit",
-    "incidents_paiement": "incidents / retards de paiement sur un credit",
-    "documents": "documents (rapports, emails, notes) relies au RAG par doc_id",
-}
-
-COLUMN_DOCS: Dict[str, str] = {
-    "entreprises.entreprise_id": "identifiant de l'entreprise, format ENT_001",
-    "entreprises.raison_sociale": "nom de l'entreprise",
-    "entreprises.secteur": "secteur d'activite",
-    "entreprises.ville": "ville du siege",
-    "entreprises.taille": "taille de l'entreprise",
-    "entreprises.forme_juridique": "forme juridique",
-    "entreprises.date_creation": "date de creation, format AAAA-MM-JJ",
-    "clients.client_id": "identifiant du client, format CLI_001",
-    "clients.entreprise_id": "entreprise du client (vide pour un particulier)",
-    "clients.type_client": "type de client",
-    "clients.segment": "segment commercial",
-    "clients.secteur": "secteur d'activite du client",
-    "clients.tranche_age": "tranche d'age (particuliers et professionnels seulement)",
-    "clients.ville": "ville du client",
-    "clients.date_entree": "date d'entree en relation, format AAAA-MM-JJ",
-    "credits.credit_id": "identifiant du credit, format CRD_0001",
-    "credits.client_id": "client emprunteur",
-    "credits.type_credit": "type de credit",
-    "credits.montant": "montant accorde en dinars (TND)",
-    "credits.taux": "taux d'interet annuel en %",
-    "credits.duree_mois": "duree du credit en mois",
-    "credits.date_octroi": "date d'octroi, format AAAA-MM-JJ",
-    "credits.statut": "statut actuel du credit",
-    "garanties.garantie_id": "identifiant de la garantie, format GAR_0001",
-    "garanties.credit_id": "credit garanti",
-    "garanties.type_garantie": "type de garantie",
-    "garanties.valeur": "valeur de la garantie en dinars (TND)",
-    "covenants.covenant_id": "identifiant du covenant, format COV_0001",
-    "covenants.credit_id": "credit concerne",
-    "covenants.indicateur": "indicateur financier suivi",
-    "covenants.operateur": "sens du seuil : la valeur doit etre <= ou >= au seuil",
-    "covenants.seuil": "seuil contractuel",
-    "covenants.valeur_constatee": "valeur mesuree pour le trimestre",
-    "covenants.trimestre": "trimestre de mesure",
-    "covenants.respecte": "Oui si le covenant est respecte, Non s'il est depasse / non respecte",
-    "incidents_paiement.incident_id": "identifiant de l'incident, format INC_0001",
-    "incidents_paiement.credit_id": "credit concerne",
-    "incidents_paiement.date_incident": "date de l'incident, format AAAA-MM-JJ",
-    "incidents_paiement.jours_retard": "nombre de jours de retard",
-    "incidents_paiement.montant_impaye": "montant impaye en dinars (TND)",
-    "incidents_paiement.regularise": "Oui si l'incident est regularise",
-    "documents.doc_id": "identifiant du document (commun avec les bases NoSQL et vectorielle), format DOC_0001",
-    "documents.client_id": "client concerne (vide si document non lie)",
-    "documents.entreprise_id": "entreprise concernee (vide si document non lie)",
-    "documents.nom_fichier": "nom du fichier source",
-    "documents.type_doc": "type de document",
-    "documents.date_doc": "date du document, format AAAA-MM-JJ",
-    "documents.lie": "Oui si le document est rapproche de la base, Non sinon",
-}
-
-
 def _is_text(ctype: str) -> bool:
     return any(t in (ctype or "").upper() for t in ("TEXT", "CHAR", "CLOB"))
 
 
 def _is_identifier(table: str, col: str, pk: bool, fk_cols: Set[str]) -> bool:
     """Colonne identifiant (pas d'Examples) : cle primaire ou nom du type
-    client_id, ID_TIERS, id, CustomerId, no_compte..."""
+    COUNTERPARTY_CODE (cle), id, CustomerId, no_compte..."""
     c = col.lower()
     return (pk or c == "id" or c.endswith("_id") or c.startswith("id_") or c.startswith("no_")
             or (len(col) > 2 and col.endswith("Id") and col[-3].islower())   # CustomerId
@@ -110,16 +47,12 @@ def _is_date(col: str) -> bool:
 
 
 def _load_docs(db_path: Path):
-    """Dictionnaire de donnees (descriptions des tables / colonnes), optionnel :
-    1. <base>.docs.json a cote de la base, s'il existe ;
-    2. sinon, pour riskover.db uniquement, les descriptions ecrites dans ce fichier ;
-    3. sinon aucune description : le modele se base sur les noms des tables et colonnes."""
+    """Descriptions des tables / colonnes : <base>.docs.json a cote de la base
+    (cree par load_limyx.py). Sans ce fichier, le modele n'a que les noms."""
     p = db_path.with_suffix(".docs.json")
     if p.exists():
         data = json.loads(p.read_text(encoding="utf-8"))
         return data.get("tables", {}), data.get("columns", {})
-    if db_path.stem == "riskover":
-        return TABLE_DOCS, COLUMN_DOCS
     return {}, {}
 
 
@@ -230,5 +163,6 @@ class DbSchema:
 if __name__ == "__main__":
     import sys
     sys.stdout.reconfigure(encoding="utf-8")
-    base = Path(__file__).resolve().parent.parent
-    print(DbSchema(base / "db" / "riskover.db").to_mschema())
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import config
+    print(DbSchema(config.RISKOVER_DB_PATH).to_mschema())
