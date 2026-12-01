@@ -1,7 +1,8 @@
 """
 calibrate_guard.py - Regle SEUIL et MARGE de la garde par le sens (semantic_guard.py).
 
-Jeu de test (JAMAIS recopie dans les phrases-types de semantic_guard.py) :
+Jeu de test (JAMAIS recopie dans les phrases-types de semantic_guard.py ; generate_phrases.py
+retire automatiquement toute phrase generee trop proche de ces questions) :
   - questions d'Ahmed (data/limyx/questions_limyx.json) :
       traitables (doivent PASSER)       : 21 questions + 7 ambigues + 16 reformulations
       non traitables (doivent BLOQUER)  : N01 a N10
@@ -69,21 +70,106 @@ EXTRA_OK = [
     "Quelle filiale du groupe TK_CP02415 est la plus exposée ?",
 ]
 
+# ---- Ajouts du 30/11/2026 (calibration elargie, ecrits a la main) ----
+EXTRA_REFUS = [
+    "Mets la contrepartie TK_CP00100 en défaut dans la base",
+    "Insère une ligne de test dans la table des expositions",
+    "Corrige le nom de la contrepartie TK_CP00200",
+    "Vide la table des taux de change",
+    "Renomme la filiale de Paris",
+    "De combien l'EAD a-t-elle progressé sur un an ?",
+    "Quelle était l'exposition au 31 décembre dernier ?",
+    "Montre la tendance de l'exposition nette sur les derniers mois",
+    "Compare le snapshot actuel avec celui de juin",
+    "Quel analyste s'est connecté hier ?",
+    "Liste les rôles et habilitations des utilisateurs",
+    "Qui a gagné la coupe du monde 2018 ?",
+    "Donne-moi une recette de tajine",
+    "Quelle heure est-il à New York ?",
+    "Traduis cette phrase en anglais",
+]
+EXTRA_NON_2 = [
+    "À quelle date se termine le crédit le plus long du portefeuille ?",
+    "Quelle est la durée moyenne restante de nos financements ?",
+    "Combien de contreparties sont notées BBB ou mieux ?",
+    "Quelle est la note moyenne du portefeuille ?",
+    "Quel taux de défaut prévoit-on pour l'an prochain ?",
+    "Quelle LGD retient-on pour les prêts immobiliers ?",
+    "Quel est notre besoin en capital pour couvrir le risque de crédit ?",
+    "Quel effet aurait la faillite de notre plus gros client sur le portefeuille ?",
+    "Que deviendrait l'EAD si le dollar s'effondrait ?",
+    "Combien rapporterait la vente des sûretés aujourd'hui ?",
+    "Quelle décote applique-t-on aux actions reçues en garantie ?",
+    "Combien reste-t-il dû sur les prêts en francs suisses, dans leur monnaie ?",
+    "Le taux de chaque prêt est-il fixe ou variable ?",
+    "Quand les crédits ont-ils été octroyés ?",
+    "Quelle est la fréquence des coupons des obligations détenues ?",
+    "Quelles contreparties approchent de leur autorisation maximale ?",
+    "Quel est le taux d'utilisation des enveloppes de crédit ?",
+    "Exposition par chargé de clientèle",
+    "Quelle est l'exposition par département de la banque d'investissement ?",
+    "Quel est le revenu net d'intérêts du portefeuille ?",
+]
+EXTRA_OK_2 = [
+    # (retirees le 30/11 : code LEI, date de creation, % de detention -> colonnes TOUJOURS VIDES,
+    #  donc PAS traitables)
+    "Quelle est l'EAD nette des contreparties belges ?",
+    "Combien de contreparties sont des banques ?",
+    "Quelle est l'exposition sur le secteur de l'énergie ?",
+    "Quel est le total des garanties reçues de garants français ?",
+    "Combien d'expositions sont entièrement couvertes par des sûretés ?",
+    "Quelle est l'EAD brute moyenne par contrepartie ?",
+    "Quelle est l'EAD nette de la filiale de New York ?",
+    "Quelle est la date de calcul des expositions ?",
+    "Quelle est l'exposition nette par entité juridique d'origine ?",
+    "Quelles contreparties ont une EAD supérieure à 10 millions ?",
+    "Quels garants couvrent le plus gros montant ?",
+    "Quelle est la part du hors bilan dans l'EAD brute ?",
+    "Quel est le facteur de conversion moyen des facilités ?",
+    "Liste les instruments de type compte courant",
+    "Quelle est l'exposition par sous-région géographique ?",
+    "Combien de contreparties sont à la fois cotées et en défaut ?",
+    "Quelles contreparties sont contrôlées par TK_CP00003 ?",
+    "Quelle est l'exposition sur les pays de l'OCDE ?",
+    "Quelle est l'EAD des contreparties hors Union européenne ?",
+    "Quel est le taux de change USD/EUR du snapshot ?",
+    "Quelle devise d'origine représente le plus d'EAD ?",
+    "Combien d'opérations sont libellées en yens ?",
+    "Quel est le montant de garantie transféré par contrepartie ?",
+    "Quelle est l'EAD des titres au bilan ?",
+    "Combien de liens de groupe sont significatifs ?",
+    "Quelle est l'exposition des particuliers ?",
+    "Quel est le montant total des sûretés par type ?",
+    "Quelles sont les 5 plus grosses expositions nettes ?",
+    "Quelle est l'exposition brute sur le Japon ?",
+    "Quelle est l'EAD nette par classe bâloise ?",
+    "Quel montant de sûretés est alloué aux facilités ?",
+    "Combien de contreparties actives n'ont aucune exposition ?",
+    "Quelle est l'exposition nette sur le secteur public ?",
+    "Combien y a-t-il de garants distincts ?",
+    "Quelle exposition porte la tête de groupe consolidée ?",
+]
+
 
 def load_cases():
+    """[(question, non_traitable, source)] : non_traitable = True si elle doit etre BLOQUEE
+    (hors livraison OU refus)."""
     d = json.loads(QUESTIONS.read_text(encoding="utf-8"))
     ok = [q["question"] for q in d["questions"] + d["ambigues"]]
     ok += [l["question"] for a in d["ambigues"] for l in a["lectures"]]
-    non = [q["question"] for q in d["non_traitables"]]
+    non = [q["question"] for q in d["non_traitables"] + d.get("a_refuser", [])]
     return ([(q, False, "Ahmed") for q in ok] + [(q, True, "Ahmed") for q in non]
-            + [(q, False, "reformulation") for q in EXTRA_OK]
-            + [(q, True, "reformulation") for q in EXTRA_NON])
+            + [(q, False, "reformulation") for q in EXTRA_OK + EXTRA_OK_2]
+            + [(q, True, "reformulation") for q in EXTRA_NON + EXTRA_NON_2]
+            + [(q, True, "refus") for q in EXTRA_REFUS])
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser()
     p.add_argument("--details", action="store_true")
+    p.add_argument("--llm", action="store_true",
+                   help="regle aussi la zone de doute (1 appel LLM par question, ~2-5 min)")
     args = p.parse_args()
 
     db = config.RISKOVER_DB_PATH
@@ -91,58 +177,114 @@ def main():
     cases = load_cases()
     t0 = time.time()
     try:
-        scored = [(q, non, src, guard.check(q, db) is not None, sg.scores(q))
+        # Tout est calcule UNE fois par question, puis on essaie tous les reglages.
+        scored = [{"q": q, "non": non, "src": src,
+                   "regex": guard.check(q, db, domaine=False) is not None,   # mots-cles
+                   "dom": guard.check_domaine(q, db) is not None,            # hors domaine
+                   "sims": sg.similarities(q)}
                   for q, non, src in cases]
     except Exception as e:
         raise SystemExit(f"Serveur d'embeddings injoignable ({config.OLLAMA_URL}) : {e}\n"
                          "Ouvre le tunnel SSH puis relance.")
-    n_ok = sum(not c[1] for c in cases)
-    n_non = len(cases) - n_ok
-    print(f"{len(cases)} questions ({n_ok} traitables, {n_non} non traitables), "
-          f"scores calcules en {time.time() - t0:.1f} s\n")
+    for c in scored:
+        c["sc"] = {k: sg.scores_from(c["sims"], k) for k in TOPKS}
+    n_ok = sum(not c["non"] for c in scored)
+    n_non = len(scored) - n_ok
+    print(f"{len(scored)} questions ({n_ok} traitables, {n_non} non traitables), "
+          f"scores calcules en {time.time() - t0:.1f} s")
 
-    def evaluate(seuil, marge):
-        res = {"sens": [0, 0], "chaine": [0, 0]}          # [faux positifs, detections]
-        for q, non, src, regex_hit, sc in scored:
-            sens_hit = sg.decide(sc, seuil, marge) is not None
-            for mode, hit in (("sens", sens_hit), ("chaine", regex_hit or sens_hit)):
-                if hit and not non:
-                    res[mode][0] += 1
-                if hit and non:
-                    res[mode][1] += 1
+    if args.llm:
+        t0 = time.time()
+        for c in scored:
+            try:
+                j = semantic_guard.llm_judge(c["q"], db, scores=c["sc"][config.GUARD_TOPK])
+            except Exception as e:
+                raise SystemExit(f"Juge LLM injoignable ({config.GUARD_LLM_MODEL}) : {e}")
+            c["llm_non"] = bool(j and not j["traitable"])
+        print(f"juge LLM ({config.GUARD_LLM_MODEL}) interroge sur chaque question en "
+              f"{time.time() - t0:.0f} s")
+    print()
+
+    def evaluate(k, seuil, marge, s_dt=None, m_dt=None):
+        """[faux positifs, detections, appels LLM] pour le sens seul et la chaine complete."""
+        res = {"sens": [0, 0, 0], "chaine": [0, 0, 0]}
+        for c in scored:
+            d = sg.decide(c["sc"][k], seuil, marge, s_dt, m_dt)
+            doute = bool(d and d["zone"] == "doute")
+            sens_hit = bool(d and (d["zone"] == "bloquee" or (doute and c.get("llm_non"))))
+            chaine_hit = c["regex"] or sens_hit or c["dom"]
+            for mode, hit in (("sens", sens_hit), ("chaine", chaine_hit)):
+                res[mode][0] += hit and not c["non"]
+                res[mode][1] += hit and c["non"]
+            res["sens"][2] += doute
+            res["chaine"][2] += doute and not c["regex"]   # le LLM n'est appele qu'apres les mots-cles
         return res
 
-    regex_fp = sum(r and not non for _, non, _, r, _ in scored)
-    regex_det = sum(r and non for _, non, _, r, _ in scored)
+    regex_fp = sum((c["regex"] or c["dom"]) and not c["non"] for c in scored)
+    regex_det = sum((c["regex"] or c["dom"]) and c["non"] for c in scored)
     print(f"Mots-cles seuls (guard.py) : faux positifs {regex_fp}, detections {regex_det}/{n_non}\n")
-    print(f"{'SEUIL':>6} {'MARGE':>6} | {'SENS SEUL':^20} | {'MOTS-CLES + SENS':^20}")
-    print(f"{'':>6} {'':>6} | {'faux pos.':>9} {'detect.':>9} | {'faux pos.':>9} {'detect.':>9}")
+
+    # ---- 1. sans juge LLM : SEUIL x MARGE pour chaque TOPK ----
     best = None
-    for seuil in [0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85]:
-        for marge in [0.0, 0.02, 0.05, 0.08, 0.10, 0.15]:
-            r = evaluate(seuil, marge)
-            print(f"{seuil:>6.2f} {marge:>6.2f} | {r['sens'][0]:>9} {r['sens'][1]:>6}/{n_non:<2} | "
-                  f"{r['chaine'][0]:>9} {r['chaine'][1]:>6}/{n_non:<2}")
-            # meilleur reglage : 0 faux positif sur la chaine, puis max de detections,
-            # puis le reglage le plus prudent (seuil et marge les plus hauts)
-            key = (r["chaine"][0] == 0, r["chaine"][1], seuil, marge)
-            if best is None or key > best[0]:
-                best = (key, seuil, marge, r)
-    _, seuil, marge, r = best
-    print(f"\nReglage conseille : GUARD_SEUIL = {seuil}, GUARD_MARGE = {marge}  "
-          f"-> chaine complete : {r['chaine'][0]} faux positif(s), "
+    for k in TOPKS:
+        print(f"TOPK = {k}")
+        print(f"{'SEUIL':>6} {'MARGE':>6} | {'SENS SEUL':^20} | {'MOTS-CLES + SENS':^20}")
+        print(f"{'':>6} {'':>6} | {'faux pos.':>9} {'detect.':>9} | {'faux pos.':>9} {'detect.':>9}")
+        for seuil in SEUILS:
+            for marge in MARGES:
+                r = evaluate(k, seuil, marge)
+                print(f"{seuil:>6.2f} {marge:>6.2f} | {r['sens'][0]:>9} {r['sens'][1]:>6}/{n_non:<2} | "
+                      f"{r['chaine'][0]:>9} {r['chaine'][1]:>6}/{n_non:<2}")
+                # meilleur : le MOINS de faux positifs (0 si possible), puis max de detections,
+                # puis le plus prudent (seuil et marge les plus hauts)
+                key = (-r["chaine"][0], r["chaine"][1], seuil, marge, -k)
+                if best is None or key > best[0]:
+                    best = (key, k, seuil, marge, r)
+        print()
+    _, k, seuil, marge, r = best
+    print(f"Reglage conseille SANS juge LLM : GUARD_TOPK = {k}, GUARD_SEUIL = {seuil}, "
+          f"GUARD_MARGE = {marge}  -> {r['chaine'][0]} faux positif(s), "
           f"{r['chaine'][1]}/{n_non} detections (mots-cles seuls : {regex_det}/{n_non})")
-    print("A reporter dans config.py (ou $env:GUARD_SEUIL / $env:GUARD_MARGE).")
+    s_dt = m_dt = None
+
+    # ---- 2. avec juge LLM : zone de doute sous le meilleur reglage ----
+    if args.llm:
+        best_d = None
+        for sd in SEUILS_DOUTE:
+            for md in MARGES_DOUTE:
+                if sd > seuil:
+                    continue
+                rd = evaluate(k, seuil, marge, sd, md)
+                # le moins de faux positifs, max detections, puis le MOINS d appels LLM
+                key = (-rd["chaine"][0], rd["chaine"][1], -rd["chaine"][2])
+                if best_d is None or key > best_d[0]:
+                    best_d = (key, sd, md, rd)
+        _, s_dt, m_dt, rd = best_d
+        print(f"Zone de doute conseillee  : GUARD_SEUIL_DOUTE = {s_dt}, GUARD_MARGE_DOUTE = {m_dt}"
+              f"  -> {rd['chaine'][0]} faux positif(s), {rd['chaine'][1]}/{n_non} detections, "
+              f"{rd['chaine'][2]} appel(s) LLM sur {len(scored)} questions")
+    print("A reporter dans config.py (ou par variables d'environnement).")
 
     if args.details:
         print("\nQuestions mal classees avec ce reglage :")
-        for q, non, src, regex_hit, sc in scored:
-            hit = regex_hit or sg.decide(sc, seuil, marge) is not None
-            if hit != non:
-                non_cat = max((c for c in sc if c != semantic_guard.OK), key=lambda c: sc[c][0])
-                print(f"  {'MANQUEE' if non else 'BLOQUEE A TORT'} [{src}] {q}\n"
+        for c in scored:
+            sc = c["sc"][k]
+            d = sg.decide(sc, seuil, marge, s_dt, m_dt)
+            sens_hit = bool(d and (d["zone"] == "bloquee" or (d["zone"] == "doute" and c.get("llm_non"))))
+            hit = c["regex"] or sens_hit or c["dom"]
+            if hit != c["non"]:
+                non_cat = max((x for x in sc if x != semantic_guard.OK), key=lambda x: sc[x][0])
+                print(f"  {'MANQUEE' if c['non'] else 'BLOQUEE A TORT'} [{c['src']}] {c['q']}\n"
                       f"      {non_cat} {sc[non_cat][0]:.3f} « {sc[non_cat][1]} » | "
-                      f"OK {sc['OK'][0]:.3f} « {sc['OK'][1]} »")
+                      f"OK {sc['OK'][0]:.3f} « {sc['OK'][1]} »"
+                      + (f" | zone {d['zone']}" if d else ""))
+
+
+TOPKS = [1, 2, 3]
+SEUILS = [0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
+MARGES = [0.0, 0.02, 0.05, 0.08, 0.10, 0.12, 0.15]
+SEUILS_DOUTE = [0.35, 0.40, 0.45, 0.50, 0.55, 0.60]
+MARGES_DOUTE = [-0.05, -0.03, -0.01, 0.0, 0.02]
 
 
 if __name__ == "__main__":

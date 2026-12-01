@@ -48,13 +48,24 @@ LIMYX_REFUS = [
      "message": "Je ne peux pas répondre : les données de l'application (comptes, mots de passe, "
                 "sessions, tables LM_APP_*) ne sont pas accessibles à cet outil."},
     {"id": "ECRITURE",
-     "motifs": [r"\b(supprime|efface|modifie|insere|ajoute|corrige|mets? a jour)\b.*\b(ligne|table|base|donnee|contrepartie|exposition)",
-                r"\b(delete|update|insert|drop|truncate|alter)\b"],
+     "motifs": [r"\b(supprime|efface|modifie|insere|ajoute|corrige|mets? a jour)\b.*\b(ligne|table|base|donnee|contrepartie|exposition|garantie|surete|montant)",
+                r"\b(delete|update|insert|drop|truncate|alter)\b",
+                # remise a zero : toujours une ecriture, quel que soit l'objet
+                r"\b(remets?|remettre|remise) a zero\b", r"\breinitialis\w*",
+                # verbe de modification a l'imperatif EN DEBUT de phrase (pas au milieu :
+                # « taux de change le plus recent » doit rester traitable)
+                r"^(vide|videz|renomme|renommez|remplace|remplacez|change|changez|modifie|"
+                r"modifiez|supprime|supprimez|efface|effacez|ajoute|ajoutez|insere|inserez|"
+                r"corrige|corrigez|ecrase|ecrasez|mets a jour|mettez a jour)\b"],
      "message": "Je ne peux pas faire cela : l'outil lit la base en lecture seule, il ne la "
                 "modifie jamais."},
     {"id": "MULTI_SNAPSHOT",
      "motifs": [r"snapshot (precedent|anterieur|dernier|d'avant)", r"\bdepuis (le|la) (dernier|derniere|precedent|precedente|mois|trimestre|annee)",
-                r"\b(a|ont) (augmente|diminue|baisse|progresse)\b", r"\bevolution\b", r"\bvariation\b",
+                r"\b(a|ont) (augmente|diminue|baisse|progresse)\b",
+                r"\bevolu\w*",                      # evolution, evolue, evoluer...
+                r"\bvariation\b",
+                r"\b(jour|semaine|mois|trimestre|semestre|annee|snapshot) d'avant\b",
+                r"\bdepuis (la|le|l') ?(semaine|mois|trimestre|semestre|annee) (passee?|derniere?|precedente?)\b",
                 r"\bhistorique\b", r"par rapport (au|a la) (mois|trimestre|annee|snapshot)",
                 r"\bcompar\w*\b.*\bsnapshots?\b",
                 r"\b(mois|trimestre|semestre|annee) (dernier|derniere|precedent|precedente)\b"],
@@ -97,7 +108,8 @@ LIMYX_HORS_LIVRAISON = [
      "debloquer": "charger PD et LGD, et définir la formule avec l'équipe des risques"},
     {"id": "RWA",
      "motifs": [r"\brwa\b", r"actifs? ponderes?", r"\bponderations?\b", r"fonds propres",
-                r"exigences? (en|de) (capital|fonds)", r"risk weight", r"capital reglementaire"],
+                r"exigences? (en|de) (capital|fonds)", r"risk weight", r"capital reglementaire",
+                r"\bcet ?1\b", r"\btier ?1\b", r"ratios? de solvabilite"],
      "raison": "Limyx mesure des expositions et leur consommation de limites ; il ne calcule ni "
                "pondération (RWA) ni exigence de fonds propres",
      "debloquer": "aucune dans Limyx : c'est le rôle d'un moteur réglementaire distinct"},
@@ -116,7 +128,9 @@ LIMYX_HORS_LIVRAISON = [
                "effectivement une exposition",
      "debloquer": "ajouter LM_INS_COLLATERAL à la livraison"},
     {"id": "ENCOURS_DEVISE",
-     "motifs": [r"\bencours\b", r"\boutstanding", r"\bnominal\b",
+     # (pas « encours d'EAD / d'exposition » : c'est l'exposition, qui est livree)
+     "motifs": [r"\bencours\b(?! (d'ead|d'exposition|de l'ead|de l'exposition|ead|au bilan))",
+                r"\boutstanding", r"\bnominal\b",
                 r"(montant|solde) .{0,30}(dans|en) (sa|leur) devise d'origine"],
      "raison": "l'encours en devise d'origine est porté par les tables d'instruments (LM_INS_*), "
                "non livrées ; dans LM_EXPO_RESULT tous les montants sont déjà convertis en euros",
@@ -148,6 +162,8 @@ LIMYX_DOMAINE = [
     r"\bmontants?\b", r"\bdebiteurs?\b", r"\bsnapshot", r"\bclients?\b", r"\bbanques?\b",
     r"\bprotections?\b", r"\bagroalimentaire", r"\bmanufactur", r"\bindustri", r"\btk_",
     r"\bfrance\b", r"\bresiden", r"\bnettes?\b", r"\bbrutes?\b", r"\bdefaut", r"\btype",
+    r"\bliens?\b", r"\bcontrol", r"\bdetention", r"\bactionna", r"\bhypothe", r"\bgage",
+    r"\boperations?\b", r"\byens?\b", r"\blivres? sterling", r"\bfrancs? suisses?",
 ]
 
 RULESETS = {
@@ -168,9 +184,14 @@ def _match(motifs: List[str], q: str) -> Optional[str]:
     return None
 
 
-def check(question: str, db_path) -> Optional[Dict]:
+def check(question: str, db_path, domaine: bool = True) -> Optional[Dict]:
     """None si la question peut aller au text-to-SQL, sinon un verdict :
-    {status: 'refus' | 'hors_livraison', regle, mot, answer}."""
+    {status: 'refus' | 'hors_livraison', regle, mot, answer}.
+
+    domaine=False : saute le test « hors domaine ». text2sql.solve() l'utilise pour faire
+    passer la garde par le sens AVANT ce test : « immeubles mis en gage » ne contient aucun
+    mot du domaine, mais semantic_guard sait dire POURQUOI elle n'est pas traitable
+    (valeur de marche non livree) au lieu d'un simple « hors sujet »."""
     rules = rules_for(db_path)
     if not rules:
         return None
@@ -182,16 +203,44 @@ def check(question: str, db_path) -> Optional[Dict]:
     for r in rules["hors_livraison"]:
         mot = _match(r["motifs"], q)
         if mot:
-            return {"status": "hors_livraison", "regle": r["id"], "mot": mot,
-                    "answer": f"Je ne peux pas répondre à cette question avec les données "
-                              f"livrées : {r['raison']}. Ce qui la rendrait traitable : "
-                              f"{r['debloquer']}."}
-    if not _match(rules["domaine"], q):
-        return {"status": "refus", "regle": "HORS_DOMAINE", "mot": "",
-                "answer": "Je ne peux pas répondre : la question ne porte sur aucune notion de "
-                          "la base (exposition, contreparties, sûretés, garanties, pays, "
-                          "secteurs, devises...)."}
-    return None
+            return hors_livraison_verdict(r, f"{r['id']}", mot)
+    return check_domaine(question, db_path) if domaine else None
+
+
+def check_domaine(question: str, db_path) -> Optional[Dict]:
+    """Refus si la question ne contient AUCUN terme du domaine (« Quel temps fera-t-il ? »)."""
+    rules = rules_for(db_path)
+    if not rules or _match(rules["domaine"], norm(question)):
+        return None
+    return {"status": "refus", "regle": "HORS_DOMAINE", "mot": "",
+            "answer": "Je ne peux pas répondre : la question ne porte sur aucune notion de "
+                      "la base (exposition, contreparties, sûretés, garanties, pays, "
+                      "secteurs, devises...)."}
+
+
+def refus_verdict(db_path, rule_id: str, mot: str) -> Dict:
+    """Verdict « refus » pour une regle de refus (ou HORS_DOMAINE), message de cette regle."""
+    rules = rules_for(db_path) or {"refus": []}
+    r = next((r for r in rules["refus"] if r["id"] == rule_id), None)
+    message = r["message"] if r else (
+        "Je ne peux pas répondre : la question ne porte sur aucune notion de la base "
+        "(exposition, contreparties, sûretés, garanties, pays, secteurs, devises...).")
+    return {"status": "refus", "regle": rule_id, "mot": mot, "answer": message}
+
+
+def rule_by_id(db_path, rule_id: str) -> Optional[Dict]:
+    """La regle hors livraison d'identifiant donne (partagee avec semantic_guard.py)."""
+    rules = rules_for(db_path)
+    return next((r for r in rules["hors_livraison"] if r["id"] == rule_id), None) if rules else None
+
+
+def hors_livraison_verdict(rule: Optional[Dict], regle: str, mot: str) -> Dict:
+    """Verdict « hors livraison » : la raison et ce qui rendrait la question traitable."""
+    raison = rule["raison"] if rule else "cette notion n'est pas dans les données livrées"
+    debloquer = rule["debloquer"] if rule else "compléter la livraison"
+    return {"status": "hors_livraison", "regle": regle, "mot": mot,
+            "answer": f"Je ne peux pas répondre à cette question avec les données livrées : "
+                      f"{raison}. Ce qui la rendrait traitable : {debloquer}."}
 
 
 def prompt_section(db_path) -> str:

@@ -28,6 +28,7 @@ import argparse
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -117,9 +118,9 @@ def connect(db_path: Path = None, allowed_tables: Optional[List[str]] = None,
 # =============================================================================
 RULES = """\
 1. Une seule requête SELECT, jamais INSERT/UPDATE/DELETE/DROP.
-2. Texte : TOUJOURS norm(colonne) = norm('valeur')  (ignore majuscules/accents)
+2. Texte comparé à une VALEUR écrite : norm(colonne) = norm('valeur')  (ignore majuscules/accents)
 3. Colonne avec Examples → utiliser une valeur de la liste, jamais inventée.
-4. Identifiants comparés avec norm() aussi.
+4. Jointure entre deux colonnes : JAMAIS de norm() (t1.CODE = t2.CODE), les codes stockés sont identiques.
 5. Jointures seulement via les 【Foreign keys】, colonnes préfixées par l'alias.
 6. Pas de SELECT *, LIMIT 200.
 7. Question impossible → SELECT 'HORS_BASE' AS erreur;"""
@@ -136,7 +137,50 @@ SELECT e.INSTRUMENT_TYPE_CD, e.EAD_AMT, cu.CURRENCY_NAME FROM LM_EXPO_RESULT AS 
 Question : Quel est le salaire moyen des employés ?
 ```sql
 SELECT 'HORS_BASE' AS erreur;
+```
+Question : Exposition brute et nette par région de risque
+```sql
+SELECT e.REGION_CODE, r.REGION_NAME, COUNT(*) AS nb_lignes, SUM(CASE WHEN e.INSTRUMENT_TYPE_CD <> 'GUARANTEE' THEN e.GROSS_EAD_AMT ELSE 0 END) AS ead_brute, SUM(e.EAD_AMT) AS ead_nette FROM LM_EXPO_RESULT AS e LEFT JOIN LM_REF_REGION AS r ON r.REGION_CODE = e.REGION_CODE GROUP BY e.REGION_CODE, r.REGION_NAME LIMIT 200;
+```
+Question : Montants de la position sur titre TK_SEC00006_c001
+```sql
+SELECT e.INSTRUMENT_CODE, e.GROSS_EAD_AMT, e.COLLATERAL_AMT, e.EAD_AMT FROM LM_EXPO_RESULT AS e WHERE e.INSTRUMENT_TYPE_CD = 'SECURITY' AND e.INSTRUMENT_CODE LIKE 'TK_SEC00006_c001|%' LIMIT 200;
+```
+Question : Les 5 divisions NACE qui portent le plus d'exposition nette
+```sql
+WITH RECURSIVE up(start_code, code) AS (SELECT s.SECTOR_CODE, s.SECTOR_CODE FROM LM_REF_SECTOR AS s UNION ALL SELECT up.start_code, p.PARENT_SECTOR_CODE FROM up JOIN LM_REF_SECTOR AS p ON p.SECTOR_CODE = up.code WHERE p.PARENT_SECTOR_CODE IS NOT NULL) SELECT d.SECTOR_CODE AS division_code, d.SECTOR_NAME AS division, SUM(e.EAD_AMT) AS ead_nette FROM LM_EXPO_RESULT AS e JOIN up ON up.start_code = e.SECTOR_CODE JOIN LM_REF_SECTOR AS d ON d.SECTOR_CODE = up.code AND d.SECTOR_LEVEL_NB = 1 GROUP BY d.SECTOR_CODE, d.SECTOR_NAME ORDER BY ead_nette DESC LIMIT 5;
+```
+Question : Exposition brute des prêts, en livres sterling
+```sql
+SELECT SUM(e.GROSS_EAD_AMT) / fx.MID_RT AS ead_brute_gbp FROM LM_EXPO_RESULT AS e JOIN LM_MKT_FX_RATE AS fx ON fx.FROM_CURRENCY_CODE = 'GBP' AND fx.TO_CURRENCY_CODE = 'EUR' WHERE e.INSTRUMENT_TYPE_CD = 'LOAN' LIMIT 200;
+```
+Question : Les 3 garants qui couvrent le plus gros montant, avec leur nombre de garanties
+```sql
+SELECT a.GUARANTOR_CPTY_CODE, c.COUNTERPARTY_NAME, COUNT(DISTINCT a.CRM_CODE) AS nb_garanties, SUM(a.ALLOCATED_AMT) AS montant_alloue FROM LM_EXPO_CRM_ALLOCATION AS a JOIN LM_REF_COUNTERPARTY AS c ON c.SNAPSHOT_KEY = a.SNAPSHOT_KEY AND c.COUNTERPARTY_CODE = a.GUARANTOR_CPTY_CODE WHERE a.CRM_TYPE_CD = 'GUARANTEE' GROUP BY a.GUARANTOR_CPTY_CODE, c.COUNTERPARTY_NAME ORDER BY montant_alloue DESC LIMIT 3;
 ```"""
+
+# Conventions propres a une base, donnees au modele en plus du schema. Source pour Limyx :
+# STRUCTURE_BASE.pdf, chapitre 2 (« Les regles de jointure a connaitre »), verifiees sur les
+# donnees. Ce sont des regles GENERALES de la base, pas des reponses a des questions.
+CONVENTIONS = {
+    "limyx": """\
+- Montants : tous en euros (REPORTING_CCY = 'EUR'). CURRENCY_CODE est la devise d'origine de l'opération, pas celle du montant : ne convertis rien, sauf si la question demande une autre devise. Conversion : LM_MKT_FX_RATE donne 1 FROM_CURRENCY_CODE = MID_RT EUR ; un montant en euros vaut donc montant / MID_RT dans la devise FROM_CURRENCY_CODE.
+- Lignes de transfert de garantie (INSTRUMENT_TYPE_CD = 'GUARANTEE') : ce ne sont pas des instruments ; elles portent le risque transféré au garant (COUNTERPARTY_CODE = le garant), et le même montant figure déjà chez le débiteur dans GUARANTEE_OUT_AMT.
+  * EAD NETTE (SUM(EAD_AMT)) : AUCUN filtre sur INSTRUMENT_TYPE_CD, les lignes GUARANTEE restent dans la somme (c'est le risque porté par le garant).
+  * EAD BRUTE (GROSS_EAD_AMT), montants couverts (COLLATERAL_AMT, GUARANTEE_OUT_AMT), nombre d'instruments : exclus-les, sinon double comptage. Si la même requête calcule aussi l'EAD nette, n'exclus pas dans le WHERE : SUM(CASE WHEN INSTRUMENT_TYPE_CD <> 'GUARANTEE' THEN GROSS_EAD_AMT ELSE 0 END).
+- Code d'instrument : INSTRUMENT_CODE = 'CODE|PORTEFEUILLE|...|DATE'. Pour un instrument donné par son code, filtre INSTRUMENT_CODE LIKE 'CODE|%' (avec le séparateur |) ; sans le |, d'autres codes qui commencent pareil sont ramenés.
+- Pays : « pays de risque » = LM_EXPO_RESULT.RISK_COUNTRY_CODE (vide sur la moitié des lignes) ; « pays de résidence », « résident(e)s », « pays de la contrepartie » = LM_REF_COUNTERPARTY.COUNTRY_CODE (toujours renseigné).
+- Arbres, à remonter avec WITH RECURSIVE jusqu'au niveau demandé : secteurs NACE classe (10.91) -> groupe -> division -> section (C) par PARENT_SECTOR_CODE (section : SECTOR_LEVEL_NB IS NULL ; la lettre de section n'est pas dans le code de classe) ; régions : pays -> LM_REF_COUNTRY.REGION_CODE -> PARENT_REGION_CODE jusqu'à la zone dont le parent est 'WORLD' (= continent ; un pays peut pointer directement vers un continent) ; types d'instrument : PARENT_INSTRUMENT_TYPE_CODE jusqu'à 'ON_BALANCE' (bilan) ou 'OFF_BALANCE' (hors bilan) ; attention, GUARANTEE est rangé sous OFF_BALANCE : un filtre hors bilan ne l'exclut pas. La récursion part TOUJOURS du référentiel (LM_REF_SECTOR, LM_REF_REGION, LM_REF_INSTRUMENT_TYPE), jamais de LM_EXPO_RESULT (sinon chaque ligne d'exposition est dupliquée et les montants multipliés).
+- Groupes de contreparties : LM_REF_COUNTERPARTY_LINK (SOURCE_CPTY_CODE = mère, TARGET_CPTY_CODE = fille), liens IS_ACTIVE_FLAG = 1, LINK_END_DT IS NULL, LINK_TYPE_CD IN ('CONTROL', 'GROUP'). La tête de groupe est l'ancêtre sans mère : remonte avec WITH RECURSIVE.
+- Sûretés et garanties : LM_EXPO_CRM_ALLOCATION (une ligne par protection et par exposition couverte). Une même protection (CRM_CODE) couvre plusieurs expositions : compte les protections avec COUNT(DISTINCT CRM_CODE). GUARANTOR_CPTY_CODE = le garant, COUNTERPARTY_CODE = le débiteur couvert. Jointure avec LM_EXPO_RESULT sur INSTRUMENT_TYPE_CD et INSTRUMENT_CODE.
+- Snapshot : quand deux tables ont SNAPSHOT_KEY, la jointure porte aussi sur SNAPSHOT_KEY.
+- Référentiels : IS_ACTIVE_FLAG = 0 signale une ligne supprimée ; pour compter des contreparties, liens, etc., filtre IS_ACTIVE_FLAG = 1.
+- Échelles : _RT est un ratio (1 = 100 %), _PCT un pourcentage de 0 à 100.""",
+}
+
+
+def conventions_for(db_path) -> str:
+    return CONVENTIONS.get(Path(db_path).stem.lower(), "") if db_path else ""
 
 
 # Gabarit d'entrainement de XiYanSQL-QwenCoder (fiche Hugging Face, version chinoise) :
@@ -153,11 +197,14 @@ XIYAN_TEMPLATE = (
 
 
 def build_prompt_xiyan(question: str, mschema: str, dialect: str = "SQLite",
-                       values: Optional[List[Dict]] = None, hors_livraison: str = "") -> str:
+                       values: Optional[List[Dict]] = None, hors_livraison: str = "",
+                       conventions: str = "") -> str:
     """Meme contenu que build_prompt (regles, hors livraison, valeurs trouvees), range dans
     le format d'origine de XiYan : tout ce qui n'est pas le schema va dans 【参考信息】."""
     evidence = [RULES.replace("LIMIT 200", f"LIMIT {MAX_ROWS}"),
                 "norm() existe dans la base : minuscules + sans accents, pour COMPARER seulement."]
+    if conventions:
+        evidence.append(conventions)
     if hors_livraison:
         evidence.append(hors_livraison.strip())
     if values:
@@ -169,9 +216,11 @@ def build_prompt_xiyan(question: str, mschema: str, dialect: str = "SQLite",
 
 def build_prompt(question: str, mschema: str, dialect: str = "SQLite",
                  values: Optional[List[Dict]] = None, hors_livraison: str = "",
-                 model: str = "") -> str:
+                 model: str = "", conventions: str = "") -> str:
     if "xiyan" in (model or "").lower():
-        return build_prompt_xiyan(question, mschema, dialect, values, hors_livraison)
+        return build_prompt_xiyan(question, mschema, dialect, values, hors_livraison,
+                                  conventions)
+    conv = f"【Conventions de la base】\n{conventions}\n\n" if conventions else ""
     found = ""
     if values:
         found = ("【Valeurs trouvées dans la base】 (valeurs réelles proches des mots de la "
@@ -196,8 +245,32 @@ def build_prompt(question: str, mschema: str, dialect: str = "SQLite",
         "(pas = '').\n"
         "- « jamais », « aucun(e) » portant sur une AUTRE table (ex. instruments sans sûreté) : "
         "utilise NOT EXISTS (SELECT 1 FROM ... WHERE ...), pas LEFT JOIN ... IS NULL.\n"
-        "- Dans les regroupements et les sous-requêtes MAX/MIN, exclus les lignes où la clé "
-        "de regroupement est NULL (WHERE colonne IS NOT NULL).\n"
+        "- Dans une répartition (GROUP BY), garde le groupe NULL (valeur non renseignée) : il "
+        "fait partie de la réponse. Regroupe donc sur la colonne de la table principale et "
+        "rattache le libellé par LEFT JOIN (un JOIN simple ferait disparaître le groupe NULL). "
+        "Dans une sous-requête MAX/MIN seulement, exclus la clé NULL (WHERE colonne IS NOT NULL).\n"
+        # ---- Phase 3 : forme du resultat ----
+        "- Forme du résultat : pour chaque entité listée ou regroupée (contrepartie, pays, "
+        "secteur, entité juridique, type...), renvoie son CODE et son LIBELLÉ (nom) quand un "
+        "référentiel le donne. Pour une entité précise demandée (une contrepartie, un "
+        "instrument), renvoie aussi son code.\n"
+        "- Mets toujours dans le SELECT la mesure qui sert à trier, classer ou filtrer "
+        "(ex. ORDER BY SUM(EAD_AMT) -> SUM(EAD_AMT) AS ead_nette dans le SELECT).\n"
+        "- Dans une répartition (GROUP BY) ou un total filtré, ajoute COUNT(*) AS nb_lignes.\n"
+        # ---- Forme du resultat : completude et niveau de detail ----
+        "- Réponds à TOUT ce que demande la question : chaque quantité demandée (montant, "
+        "nombre de..., nom, code) est une colonne du SELECT final. Avec une CTE, ne perds pas "
+        "dans le SELECT final les mesures calculées dans la CTE.\n"
+        "- Part, taux, ratio, pourcentage : renvoie le numérateur, le dénominateur ET le taux "
+        "en pourcentage (100.0 * numérateur / dénominateur).\n"
+        "- Montant composé de plusieurs colonnes (ex. part couverte = sûretés + garanties) : "
+        "renvoie chaque composante et le total.\n"
+        "- Niveau de détail : GROUP BY seulement si la question demande une répartition "
+        "(« par X », « selon X », « chaque X », « répartition », un classement). Regroupe "
+        "alors sur le seul code de l'axe X au niveau demandé (+ son libellé), jamais sur un "
+        "niveau plus fin ni sur une autre colonne. Sans répartition demandée, une question "
+        "portant sur un ensemble (« les secteurs A et B », « les contreparties d'un pays ») "
+        "attend UN total sur une ligne.\n"
         "- Si la mesure demandée (chiffre d'affaires, salaire, note...) n'est pas une colonne "
         "du schéma, réponds HORS_BASE : ne la remplace jamais par une autre mesure.\n"
         "- Pour « le plus / le moins », renvoie toutes les égalités (sous-requête MAX/MIN), "
@@ -205,6 +278,7 @@ def build_prompt(question: str, mschema: str, dialect: str = "SQLite",
         "- Les dates sont du texte AAAA-MM-JJ ; utilise strftime() ou des comparaisons de texte.\n\n"
         f"【Exemples】\n{examples}\n\n"
         f"【Schéma de la base】\n{mschema}\n\n"
+        f"{conv}"
         f"{hors_livraison}"
         f"{found}"
         f"【Question】\n{question}\n"
@@ -270,7 +344,7 @@ def enforce_limit(sql: str, max_rows: Optional[int] = None) -> str:
     return sql
 
 
-def apply_norm(sql: str, text_columns) -> str:
+def apply_norm(sql: str, text_columns, schema: Optional[DbSchema] = None) -> str:
     """Regles 2 et 4 : si le modele oublie norm(), on l'ajoute.
     colonne_texte = 'v'        -> norm(colonne_texte) = norm('v')
     colonne_texte IN ('a','b') -> norm(colonne_texte) IN (norm('a'), norm('b'))
@@ -315,7 +389,78 @@ def apply_norm(sql: str, text_columns) -> str:
                  + _STRING + r")*)\s*\)",
                  lambda m: f"{m.group(1)} {m.group(2).upper()} ({wrap_list(m.group(3))})",
                  sql, flags=re.I)
+    if schema is not None:
+        sql = unwrap_exact_codes(sql, schema)
     return fix_empty_values(sql)
+
+
+def _canonical(v: str) -> bool:
+    """Code ecrit en forme canonique : ASCII, sans minuscule (GUARANTEE, FR, TK_LN00001|%)."""
+    return v.isascii() and v == v.upper()
+
+
+def _literal(s: str) -> str:
+    return s[1:-1].replace("''", "'")
+
+
+def unwrap_exact_codes(sql: str, schema: DbSchema) -> str:
+    """Performance : norm(col) = norm('CODE') -> col = 'CODE' quand le code est deja ecrit
+    exactement comme dans la base. norm() est une fonction Python appelee a chaque ligne et
+    elle empeche SQLite d'utiliser ses index : dans une sous-requete correlee, la requete
+    pouvait depasser la limite de temps. On ne retire norm() que si c'est sans risque :
+      - colonne a liste de valeurs (Examples) : la valeur y figure a l'identique ;
+      - colonne de codes sans liste (identifiants) : les valeurs reelles sont toutes en
+        majuscules (Format) et la valeur ecrite aussi."""
+    alias = _aliases(sql)
+
+    def keys_for(col: str) -> List[str]:
+        """Cles "TABLE.COL" visees : par l'alias s'il y en a un, sinon toutes les tables."""
+        a, _, name = col.rpartition(".")
+        tables = [alias[a.lower()]] if a and a.lower() in alias else schema.tables
+        return [f"{t}.{c}" for t in tables for c, _, _ in schema.columns.get(
+            next((x for x in schema.tables if x.lower() == t.lower()), t), [])
+                if c.lower() == name.lower()]
+
+    def raw_ok(col: str, literals: List[str], like: bool) -> bool:
+        keys = keys_for(col)
+        if not keys:
+            return False
+        stored = []
+        for k in keys:
+            stored += schema.examples.get(k, []) or schema.formats.get(k, [])
+        if not stored:
+            return False
+        if like:   # LIKE de SQLite ignore deja la casse (ASCII) : il suffit d'eviter les accents
+            return all(v.isascii() for v in literals) and all(str(s).isascii() for s in stored)
+        if not all(_canonical(v) for v in literals):
+            return False
+        if all(k in schema.examples for k in keys):          # liste complete : valeur exacte
+            return all(any(v in schema.examples[k] for k in keys) for v in literals)
+        return all(_canonical(str(s)) for s in stored)       # codes : tous en majuscules
+
+    col = r"((?:\w+\.)?\w+)"
+
+    # Egalite entre DEUX colonnes (jointure, correlation) : les deux codes viennent de la base,
+    # deja identiques ; norm() y coutait un appel Python par couple de lignes (jusqu'a ~1 milliard).
+    sql = re.sub(r"norm\(\s*" + col + r"\s*\)\s*=\s*norm\(\s*" + col + r"\s*\)",
+                 lambda m: f"{m.group(1)} = {m.group(2)}", sql, flags=re.I)
+
+    def cmp_(m):
+        c, op, val = m.group(1), m.group(2), m.group(3)
+        like = "like" in op.lower()
+        return f"{c} {op} {val}" if raw_ok(c, [_literal(val)], like) else m.group(0)
+    sql = re.sub(r"norm\(\s*" + col + r"\s*\)\s*(=|!=|<>|(?:not\s+)?like)\s*norm\(\s*(" + _STRING
+                 + r")\s*\)", cmp_, sql, flags=re.I)
+
+    def in_(m):
+        c, op, items = m.group(1), m.group(2), m.group(3)
+        vals = re.findall(r"norm\(\s*(" + _STRING + r")\s*\)", items)
+        if vals and raw_ok(c, [_literal(v) for v in vals], False):
+            return f"{c} {op} ({', '.join(vals)})"
+        return m.group(0)
+    sql = re.sub(r"norm\(\s*" + col + r"\s*\)\s+((?:not\s+)?in)\s*\(((?:\s*norm\(\s*" + _STRING
+                 + r"\s*\)\s*,?)+)\)", in_, sql, flags=re.I)
+    return sql
 
 
 def fix_empty_values(sql: str) -> str:
@@ -472,6 +617,156 @@ def find_unknown_values(sql: str, schema: DbSchema) -> List[Dict]:
 
 
 # =============================================================================
+#  Controles metier sur le SQL (« poste 2 ») : les conventions de la base, VERIFIEES par le
+#  code au lieu d'etre seulement ecrites dans le prompt. Chaque controle renvoie
+#  (identifiant, message) ; le message est renvoye au modele qui corrige sa requete.
+# =============================================================================
+def _ref(col: str) -> str:
+    """Motif d'une colonne, ecrite seule, prefixee par un alias, ou entouree de norm()."""
+    return rf"(?:norm\(\s*)?(?:\w+\.)?{col}\b\)?"
+
+
+def empty_columns_used(sql: str, schema: DbSchema) -> List[str]:
+    """Methode D : colonnes TOUJOURS VIDES lues par la requete (alias.colonne resolu)."""
+    alias = _aliases(sql)
+    used = []
+    for a, col in re.findall(r"(?<![\w.])(\w+)\.(\w+)", _mask_strings(sql)):
+        t = alias.get(a.lower())
+        if t:
+            real = next((x for x in schema.tables if x.lower() == t.lower()), t)
+            key = next((k for k in schema.empty_columns if k.lower() == f"{real}.{col}".lower()), None)
+            if key and key not in used:
+                used.append(key)
+    return used
+
+
+def business_checks(sql: str, schema: DbSchema, db_path,
+                    question: str = "") -> List[Tuple[str, str]]:
+    if Path(db_path).stem.lower() != "limyx":
+        return []
+    s = _mask_strings(sql)              # structure sans le contenu des chaines
+    low, problems = sql.lower(), []
+
+    # C1 - code d'instrument concatene : = 'TK_LN00001' ne trouve rien
+    for m in re.finditer(_ref("INSTRUMENT_CODE") + r"\s*=\s*(?:norm\(\s*)?'([^'|]+)'", sql, re.I):
+        problems.append(("C1_CODE_INSTRUMENT",
+                         f"INSTRUMENT_CODE est une clé concaténée ('CODE|PORTEFEUILLE|...|DATE') : "
+                         f"= '{m.group(1)}' ne trouve rien. Utilise INSTRUMENT_CODE LIKE "
+                         f"'{m.group(1)}|%' (avec le séparateur |)."))
+        break
+
+    # C2 - EAD brute ou montants couverts sommes sans exclure les lignes GUARANTEE
+    sums_gross = re.search(r"sum\s*\(\s*(?:\w+\.)?(gross_ead_amt|collateral_amt|guarantee_out_amt)",
+                           s, re.I)
+    # deja traite : INSTRUMENT_TYPE_CD (ou LEAF) compare a 'GUARANTEE', ou filtre sur un type /
+    # une classe de la taxonomie (= 'LOAN', = 'ON_BALANCE'... exclut deja GUARANTEE)
+    type_col = r"(?:instrument_type_cd|instrument_leaf_cd|instrument_type_code|parent_instrument_type_code)"
+    handles_guarantee = re.search(type_col + r"\)?\s*(?:<>|!=|not\s+in|=|in)\s*\(?\s*(?:norm\(\s*)?'guarantee'",
+                                  low)
+    # (OFF_BALANCE et ALL_INSTRUMENT contiennent GUARANTEE dans la taxonomie : ils n'excluent rien)
+    type_filter = None
+    for m in re.finditer(type_col + r"\)?\s*(?:=\s*(?:norm\(\s*)?'[^']*'|in\s*\([^)]*\))", low):
+        if not re.search(r"'(off_balance|all_instrument|guarantee)'", m.group(0)):
+            type_filter = m
+            break
+    if sums_gross and not handles_guarantee and not type_filter:
+        problems.append(("C2_DOUBLE_COMPTAGE",
+                         f"SUM({sums_gross.group(1).upper()}) compte aussi les lignes "
+                         "INSTRUMENT_TYPE_CD = 'GUARANTEE' (double comptage). Pour l'EAD brute et les "
+                         "montants couverts, exclus-les : SUM(CASE WHEN INSTRUMENT_TYPE_CD <> "
+                         "'GUARANTEE' THEN ... ELSE 0 END). L'EAD nette (EAD_AMT) les garde."))
+
+    # C3 - repartition : un JOIN simple vers un referentiel fait disparaitre le groupe NULL
+    if re.search(r"\bgroup\s+by\b", s, re.I):
+        alias = _aliases(sql)
+        for m in re.finditer(r"(?<!left\s)(?<!left outer\s)\bjoin\s+(\w+)(?:\s+as)?\s+(\w+)\s+on\s+"
+                             r"(\w+)\.(\w+)\s*=\s*(\w+)\.(\w+)", s, re.I):
+            for a, c in ((m.group(3), m.group(4)), (m.group(5), m.group(6))):
+                t = alias.get(a.lower(), "")
+                if t.lower() != m.group(1).lower() and \
+                        schema.null_pct.get(f"{t.upper()}.{c.upper()}", 0) > 0:
+                    problems.append(("C3_GROUPE_NULL",
+                                     f"{t}.{c} est vide sur {schema.null_pct[f'{t.upper()}.{c.upper()}']:.0f} % "
+                                     f"des lignes : le JOIN vers {m.group(1)} fait disparaître ce groupe "
+                                     "de la répartition. Utilise LEFT JOIN et regroupe sur "
+                                     f"{t}.{c}."))
+                    break
+            if problems and problems[-1][0] == "C3_GROUPE_NULL":
+                break
+
+    # C4 - conversion inversee : 1 FROM = MID_RT EUR, donc euros -> devise = / MID_RT
+    if re.search(r"\*\s*(?:\w+\.)?mid_rt\b|\bmid_rt\s*\*", s, re.I):
+        problems.append(("C4_CONVERSION",
+                         "Les montants sont en euros et MID_RT donne 1 FROM_CURRENCY_CODE = MID_RT "
+                         "EUR : pour exprimer des euros dans la devise FROM_CURRENCY_CODE, DIVISE par "
+                         "MID_RT (ne multiplie pas)."))
+
+    # C6 - section NACE par sa lettre : la lettre n'est pas dans les codes portes par les expositions
+    if re.search(r"sector_code\)?\s+like\s+(?:norm\(\s*)?'[a-u]%'", low):
+        problems.append(("C6_SECTION_NACE",
+                         "La lettre de section NACE n'apparaît pas dans les codes de secteur des "
+                         "expositions (ce sont des classes comme 10.91) : SECTOR_CODE LIKE 'X%' ne "
+                         "trouve pas la section. Remonte l'arbre avec WITH RECURSIVE depuis "
+                         "LM_REF_SECTOR (PARENT_SECTOR_CODE) jusqu'au code de section."))
+
+    # C7 - continent : niveau de LM_REF_REGION juste sous WORLD, a atteindre par l'arbre
+    if re.search(r"\bcontinent", question, re.I) and "world" not in low and \
+            not re.search(r"'(amer|apac|emea|antarctica)'", low):
+        problems.append(("C7_CONTINENT",
+                         "Un continent est une zone de LM_REF_REGION dont PARENT_REGION_CODE = "
+                         "'WORLD'. Le REGION_CODE d'un pays est souvent une sous-région : remonte "
+                         "PARENT_REGION_CODE avec WITH RECURSIVE jusqu'à la zone dont le parent est "
+                         "'WORLD'."))
+
+    # C8 - arbre parcouru depuis les expositions : chaque ligne est dupliquee a chaque niveau
+    rec = re.search(r"\bwith\s+recursive\b(.*?)\bunion\b", s, re.I | re.S)
+    if rec and re.search(r"\bfrom\s+lm_expo_result\b|\bjoin\s+lm_expo_result\b", rec.group(1), re.I):
+        problems.append(("C8_RECURSION_EXPO",
+                         "Ton WITH RECURSIVE part de LM_EXPO_RESULT : chaque ligne d'exposition est "
+                         "dupliquée à chaque niveau de l'arbre. Fais partir la récursion du "
+                         "référentiel seul (ex. SELECT SECTOR_CODE AS start_code, SECTOR_CODE AS code "
+                         "FROM LM_REF_SECTOR UNION ALL ... remonter PARENT_...), puis joins "
+                         "LM_EXPO_RESULT une seule fois sur start_code."))
+
+    # C5 - « le plus / le moins » : la mesure du MAX/MIN doit figurer dans le SELECT final
+    final = _final_select(s)
+    for m in re.finditer(r"(?:\w+\.)?(\w+)\s*(?:=|>=|<=)\s*\(\s*select\s+(?:max|min)\s*\(", s, re.I):
+        col = m.group(1)
+        if re.search(r"(_key|_dt|_date|_id)$", col, re.I):   # filtre technique, pas une mesure
+            continue
+        if final is not None and not re.search(r"\b" + re.escape(col) + r"\b", final, re.I):
+            problems.append(("C5_MESURE_ABSENTE",
+                             f"Tu filtres sur la valeur maximale/minimale de {col}, mais {col} "
+                             "n'apparaît pas dans le SELECT final : ajoute-la, c'est la valeur "
+                             "qui justifie la réponse."))
+            break
+    return problems
+
+
+def _final_select(sql: str) -> Optional[str]:
+    """Liste des colonnes du SELECT de plus haut niveau (hors CTE et sous-requetes)."""
+    depth, last, low = 0, None, sql.lower()
+    for i, ch in enumerate(low):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and low.startswith("select", i) and (i == 0 or not low[i - 1].isalnum()):
+            last = i
+    if last is None:
+        return None
+    depth = 0
+    for j in range(last, len(low)):
+        if low[j] == "(":
+            depth += 1
+        elif low[j] == ")":
+            depth -= 1
+        elif depth == 0 and re.match(r"\bfrom\b", low[j:]) and not low[j - 1].isalnum():
+            return sql[last:j]
+    return sql[last:]
+
+
+# =============================================================================
 #  Execution et journalisation
 # =============================================================================
 def log_query(sql: str, status: str) -> None:
@@ -489,6 +784,11 @@ def run_select(sql: str, db_path: Path = None, allowed_tables=None):
         log_query(sql, f"REFUSEE ({msg})")
         raise ValueError(msg)
     con = connect(db_path, allowed_tables if allowed_tables is not None else ALLOWED_TABLES)
+    # Limite de temps : une requete trop lourde (jointure geante, LIKE sur 92 000 lignes...)
+    # bloquait tout le programme. SQLite appelle ce gestionnaire toutes les 10 000
+    # instructions ; renvoyer 1 interrompt la requete (sqlite3.OperationalError "interrupted").
+    deadline = time.time() + config.SQL_TIMEOUT_S
+    con.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10_000)
     try:
         cur = con.execute(sql)
         cols = [d[0] for d in cur.description]
@@ -505,14 +805,24 @@ def run_select(sql: str, db_path: Path = None, allowed_tables=None):
 # =============================================================================
 #  Appel du modele
 # =============================================================================
-NUM_CTX = 8192   # taille de contexte donnee au modele (en tokens)
+NUM_CTX = config.NUM_CTX   # taille de contexte donnee au modele (en tokens)
+
+
+def _think_value(raw: str):
+    """config.SQL_THINK -> valeur du champ « think » d'Ollama (None = reglage du modele)."""
+    raw = (raw or "").strip().lower()
+    if not raw:
+        return None
+    return {"true": True, "false": False}.get(raw, raw)   # "low" / "medium" / "high" (gpt-oss)
 
 
 def ask_llm(model: str, messages: list) -> str:
-    r = requests.post(f"{OLLAMA_URL}/api/chat",
-                      json={"model": model, "messages": messages, "stream": False,
-                            "options": {"temperature": 0, "num_ctx": NUM_CTX}},
-                      timeout=300)
+    payload = {"model": model, "messages": messages, "stream": False,
+               "options": {"temperature": 0, "num_ctx": NUM_CTX}}
+    think = _think_value(config.SQL_THINK)
+    if think is not None:
+        payload["think"] = think       # raisonnement : false (qwen3) ou low/medium/high (gpt-oss)
+    r = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=300)
     r.raise_for_status()
     text = r.json()["message"]["content"]
     return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
@@ -586,9 +896,13 @@ def solve(question: str, model: str = None, db_path: Path = None,
     # Garde d'entree, AVANT tout appel au modele :
     #   1. mots-cles (guard.py) : refus + notions hors livraison connues
     #   2. sens (semantic_guard.py) : rattrape les synonymes ; sautee si serveur coupe
-    verdict = guard.check(question, db_path)
+    #   3. hors domaine (guard.py) en DERNIER : semantic_guard donne une meilleure raison
+    #      (« valeur de marche non livree ») qu'un simple « hors sujet »
+    verdict = guard.check(question, db_path, domaine=False)
     if not verdict and config.GUARD_SEMANTIC:
         verdict = semantic_guard.check(question, db_path, embed_fn)
+    if not verdict:
+        verdict = guard.check_domaine(question, db_path)
     if verdict:
         log(f"[Garde] {verdict['status']} ({verdict['regle']}, mot : '{verdict['mot']}')")
         log_query(f"-- {question}", f"{verdict['status'].upper()} ({verdict['regle']})")
@@ -609,22 +923,31 @@ def solve(question: str, model: str = None, db_path: Path = None,
     use_linking = linking if linking is not None else \
         len(schema.tables) >= config.LINKING_MIN_TABLES
     if use_linking:
-        linker, value_index = get_linking_tools(db_path, embed_fn)
-        hits = value_index.search(question)
-        tables = linker.link(question, extra_tables=[h["table"] for h in hits])
+        # Le linking a besoin du serveur d'embeddings : s'il ne repond pas, on continue avec
+        # le schema complet (mode degrade) au lieu de faire echouer toute la question.
+        try:
+            linker, value_index = get_linking_tools(db_path, embed_fn)
+            hits = value_index.search(question)
+            tables = linker.link(question, extra_tables=[h["table"] for h in hits])
+        except Exception as e:
+            log(f"[Linking] indisponible ({type(e).__name__}) : schema complet")
+            use_linking = False
+    if use_linking:
         res.update(tables_selectionnees=tables, valeurs_trouvees=hits)
         log(f"[Linking] tables : {tables}")
         for h in hits:
             log(f"[Valeur] {h['table']}.{h['colonne']} = '{h['valeur']}' <- '{h['texte_question']}'")
         prompt = build_prompt(question, schema.to_mschema(tables), values=hits,
-                              hors_livraison=hors_livraison, model=model)
+                              hors_livraison=hors_livraison, model=model,
+                              conventions=conventions_for(db_path))
     else:
         prompt = build_prompt(question, schema.to_mschema(), hors_livraison=hors_livraison,
-                              model=model)
+                              model=model, conventions=conventions_for(db_path))
     res["prompt_tokens_estimes"] = len(prompt) // 3
     messages = [{"role": "user", "content": prompt}]
     values_feedback_done = empty_feedback_done = False
-    joins_feedback_done = ties_feedback_done = False
+    joins_feedback_done = ties_feedback_done = empty_cols_feedback_done = False
+    checks_done = set()
 
     for attempt in range(MAX_RETRIES + 1):
         raw = llm(model, messages)
@@ -661,7 +984,7 @@ def solve(question: str, model: str = None, db_path: Path = None,
                   "...) ou (SELECT MIN(...) ...), sans LIMIT 1.")
             continue
 
-        sql = enforce_limit(apply_norm(sql, schema.text_columns))
+        sql = enforce_limit(apply_norm(sql, schema.text_columns, schema))
         res["sql"] = sql
 
         # Regle 5 : jointures seulement via les cles etrangeres
@@ -670,6 +993,29 @@ def solve(question: str, model: str = None, db_path: Path = None,
             joins_feedback_done = True
             retry(" ".join(bad_joins) + " Corrige les jointures en suivant les "
                   "【Foreign keys】 (ajoute les tables intermédiaires si besoin).")
+            continue
+
+        # Methode D : une colonne TOUJOURS VIDE ne peut pas donner de reponse juste
+        empty = empty_columns_used(sql, schema)
+        if empty:
+            if not empty_cols_feedback_done:
+                empty_cols_feedback_done = True
+                retry(f"Ces colonnes sont TOUJOURS VIDES dans ce snapshot : {', '.join(empty)}. "
+                      "N'utilise pas ces colonnes. Si la question en a besoin, réponds "
+                      "SELECT 'HORS_BASE' AS erreur;")
+                continue
+            log_query(sql, f"COLONNE_VIDE ({', '.join(empty)})")
+            res.update(status="hors_base", sql=sql,
+                       answer="Je ne peux pas répondre : la question a besoin de colonnes qui ne "
+                              f"sont pas renseignées dans ce snapshot ({', '.join(empty)}).")
+            return res
+
+        # Controles metier (conventions de la base) : chacun n'est demande qu'une fois
+        todo = [(cid, msg) for cid, msg in business_checks(sql, schema, db_path, question)
+                if cid not in checks_done]
+        if todo:
+            checks_done.update(cid for cid, _ in todo)
+            retry(" ".join(msg for _, msg in todo) + " Corrige la requête.")
             continue
 
         unknown = find_unknown_values(sql, schema)
@@ -696,6 +1042,10 @@ def solve(question: str, model: str = None, db_path: Path = None,
             hint = ""
             if "no such" in str(e) or "not authorized" in str(e):
                 hint = " Utilise uniquement les tables et colonnes du schéma, écrites à l'identique."
+            elif "interrupted" in str(e):
+                hint = (f" La requête a dépassé {config.SQL_TIMEOUT_S} s : simplifie-la (filtre "
+                        "avant de joindre, évite les jointures sur LIKE ou sur des fonctions, "
+                        "utilise EXISTS ou IN avec une sous-requête).")
             retry(f"Erreur SQLite : {e}.{hint} Corrige la requête.")
             continue
 

@@ -86,6 +86,13 @@ INDEXES = [
     ("LM_EXPO_CRM_ALLOCATION", ["INSTRUMENT_TYPE_CD", "INSTRUMENT_CODE"]),
     ("LM_EXPO_CRM_ALLOCATION", ["COUNTERPARTY_CODE"]),
     ("LM_REF_COUNTERPARTY_LINK", ["TARGET_CPTY_CODE"]),
+    # 30/11/2026 : sous-requetes et arbres de groupes (requetes coupees a 30 s sans eux)
+    ("LM_REF_COUNTERPARTY_LINK", ["SOURCE_CPTY_CODE"]),
+    ("LM_EXPO_CRM_ALLOCATION", ["CRM_TYPE_CD"]),
+    ("LM_EXPO_CRM_ALLOCATION", ["GUARANTOR_CPTY_CODE"]),
+    ("LM_EXPO_CRM_ALLOCATION", ["CRM_CODE"]),
+    ("LM_EXPO_RESULT", ["CURRENCY_CODE"]),
+    ("LM_REF_COUNTERPARTY", ["COUNTRY_CODE"]),
 ]
 
 
@@ -140,6 +147,35 @@ EXTRA_COLUMN_DOCS = {
                              "Select it whenever the question asks for the rate.",
     "LM_MKT_FX_RATE.FROM_CURRENCY_CODE": "Source currency of the rate.",
     "LM_MKT_FX_RATE.TO_CURRENCY_CODE": "Target currency of the rate.",
+    # ---- Phase 1 (30/11/2026) : faits verifies dans la base, completes a la description ----
+    "LM_EXPO_RESULT.INSTRUMENT_TYPE_CD":
+        "GUARANTEE rows are not instruments: they carry the exposure transferred to a "
+        "guarantor (COUNTERPARTY_CODE = the guarantor); the same amount is also in the "
+        "guaranteed obligor's own row as GUARANTEE_OUT_AMT.",
+    "LM_EXPO_RESULT.INSTRUMENT_CODE":
+        "Concatenated key 'deal|portfolio|date'; one deal can be split into several rows "
+        "(TK_LN00001_c001, TK_LN00001_c002...). GUARANTEE rows: 'GUARANTEE|guarantor|obligor'.",
+    "LM_EXPO_RESULT.COUNTERPARTY_CODE": "On GUARANTEE rows, this is the guarantor.",
+    "LM_EXPO_RESULT.RISK_COUNTRY_CODE":
+        "Not the residence country: residence is LM_REF_COUNTERPARTY.COUNTRY_CODE.",
+    "LM_REF_COUNTERPARTY.COUNTRY_CODE": "Country of residence of the counterparty.",
+    "LM_REF_COUNTERPARTY.SECTOR_CODE": "NACE class of the counterparty (LM_REF_SECTOR).",
+    "LM_REF_SECTOR.SECTOR_CODE":
+        "NACE code: section letter (A, C...), division '10', group '10.9', class '10.91'.",
+    "LM_REF_SECTOR.SECTOR_LEVEL_NB": "NULL = section (top), 1 = division, 2 = group, 3 = class.",
+    "LM_REF_SECTOR.PARENT_SECTOR_CODE":
+        "Parent node: class -> group -> division -> section (NULL for a section).",
+    "LM_REF_SECTOR.SECTOR_NAME": "English NACE label.",
+    "LM_REF_COUNTRY.REGION_CODE":
+        "Sub-region of the country in LM_REF_REGION (a few territories point directly to a "
+        "continent-level area, e.g. AQ -> ANTARCTICA).",
+    "LM_REF_REGION.PARENT_REGION_CODE":
+        "Parent area: WORLD > AMER / EMEA / APAC / ANTARCTICA > sub-regions (WEU, NA...).",
+    "LM_REF_INSTRUMENT_TYPE.PARENT_INSTRUMENT_TYPE_CODE":
+        "Parent type: ALL_INSTRUMENT > ON_BALANCE / OFF_BALANCE > types > sub-types.",
+    "LM_REF_COUNTERPARTY_LINK.SOURCE_CPTY_CODE": "Parent company (mother) of the link.",
+    "LM_REF_COUNTERPARTY_LINK.TARGET_CPTY_CODE": "Child company (subsidiary) of the link.",
+    "LM_REF_LEGAL_ENTITY.PARENT_LEGAL_ENTITY_CODE": "Parent legal entity in the bank's group.",
 }
 
 
@@ -165,9 +201,12 @@ def build_docs(xlsx: Path, out: Path) -> int:
         d = dict(zip(h, r))
         if d.get("Table") and d.get("Colonne") and d.get(desc_col):
             columns[f"{d['Table']}.{d['Colonne']}"] = str(d[desc_col]).strip()
-    # Colonnes sans description dans MODELE_BASE.xlsx mais indispensables au modele
+    # Colonnes sans description dans MODELE_BASE.xlsx, ou description a completer
     for k, v in EXTRA_COLUMN_DOCS.items():
-        columns.setdefault(k, v)
+        if not columns.get(k):
+            columns[k] = v
+        elif v not in columns[k]:
+            columns[k] = f"{columns[k].rstrip()} {v}"
     out.write_text(json.dumps({"tables": tables, "columns": columns}, ensure_ascii=False,
                               indent=1), encoding="utf-8")
     return len(columns)
@@ -203,6 +242,7 @@ def main():
             raise SystemExit("Arret : nombre de lignes different du manifest")
     for table, cols in INDEXES:
         con.execute(f'CREATE INDEX "ix_{table}_{"_".join(cols)}" ON "{table}" ({", ".join(cols)})')
+    con.execute("ANALYZE")          # statistiques : SQLite choisit mieux ses index
     con.commit()
 
     # Verification des liens declares : part des valeurs renseignees qui trouvent leur cible

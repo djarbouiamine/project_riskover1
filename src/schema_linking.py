@@ -110,7 +110,9 @@ class Embedder:
             chunk = missing[i:i + self.batch_size]
             for t, v in zip(chunk, self._call(chunk)):
                 self.cache[self._key(t)] = v
-        if missing and save and self.cache_path:
+        # Jamais de sauvegarde avec un faux modele (embed_fn de test) : ses vecteurs
+        # empoisonneraient le cache des vrais embeddings (meme cle model|texte).
+        if missing and save and self.cache_path and not self.embed_fn:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             self.cache_path.write_text(json.dumps(self.cache), encoding="utf-8")
         return [self.cache[self._key(t)] for t in texts]
@@ -137,7 +139,7 @@ class SchemaLinker:
         self.col_texts: List[Tuple[str, str]] = []   # (table, phrase)
         self.table_words: Dict[str, Set[str]] = {}
         for t in schema.tables:
-            cols = schema.columns[t]
+            cols = schema.visible_columns(t)      # sans les colonnes vides ni techniques
             col_desc = ", ".join(f"{c} ({schema.column_doc(t, c)})" if schema.column_doc(t, c)
                                  else c for c, _, _ in cols)
             self.table_texts[t] = f"Table {t} : {schema.table_doc(t)}. Colonnes : {col_desc}"

@@ -18,6 +18,7 @@ RISKOVER_DB_PATH = Path(os.getenv("RISKOVER_DB_PATH", DB_DIR / "limyx.db"))
 # Limites de lignes (modifiables aussi avec --limit et --show)
 MAX_ROWS = int(os.getenv("MAX_ROWS", "200"))      # lignes max renvoyees par la base (LIMIT)
 SHOW_ROWS = int(os.getenv("SHOW_ROWS", "10"))     # lignes affichees a l'ecran
+SQL_TIMEOUT_S = int(os.getenv("SQL_TIMEOUT_S", "30"))  # duree max d'une requete SQL (secondes)
 ANSWER_ROWS = int(os.getenv("ANSWER_ROWS", "50"))  # lignes donnees au modele qui redige la reponse
 
 # Logs
@@ -36,9 +37,19 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11435")
 MODEL_NAME = os.getenv("MODEL_NAME", "qwen3:14b")
 
 # Modele text-to-SQL (prompt au format M-Schema).
-# Benchmark du 10/11/2026 : qwen2.5-coder:14b 24/25 (1.3 s/question), gpt-oss 25/25 (3.6 s),
-# qwen3:14b 24/25 (16.8 s).
-SQL_MODEL = os.getenv("SQL_MODEL", "qwen2.5-coder:14b")
+# Benchmark Limyx du 30/11/2026 (37 questions SQL, bon / faux / temps total) :
+#   qwen2.5-coder:14b 19 / 17 / 272 s   qwen3:14b 25 / 12 / 1803 s
+#   gpt-oss           22 / 9 puis 25 / 11 / ~700 s  -> le moins de reponses fausses
+# Puis regles de forme + controles C5-C8 (text2sql.business_checks), gpt-oss :
+#   28 bons / 3 abstentions / 6 faux, RS(10) = -21 (depart : -386) ; 14/14 questions N ;
+#   jeu M (12 questions ecrites apres les reglages) : 8 bons / 3 abstentions / 1 faux
+SQL_MODEL = os.getenv("SQL_MODEL", "gpt-oss:latest")
+# Raisonnement du modele SQL (champ « think » d'Ollama) : vide = reglage du modele,
+# "false" = sans reflexion (qwen3 plus rapide), "low" / "medium" / "high" (gpt-oss)
+SQL_THINK = os.getenv("SQL_THINK", "")
+# Contexte du modele SQL (tokens) : le prompt fait ~5 000 tokens et gpt-oss reflechit avant de
+# repondre ; avec 8 192, sa reflexion remplissait le contexte -> reponse vide (« Requete vide »).
+NUM_CTX = int(os.getenv("NUM_CTX", "16384"))
 
 # Modele d'embeddings (schema linking, garde par le sens ; plus tard le RAG)
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
@@ -58,10 +69,20 @@ LINKING_MIN_TABLES = int(os.getenv("LINKING_MIN_TABLES", "1"))
 # « hors livraison » et « traitables ». Elle est bloquee seulement si elle est nettement
 # plus proche du camp hors livraison :
 #     meilleur_score_hors >= GUARD_SEUIL  ET  meilleur_score_hors - score_ok >= GUARD_MARGE
-# Valeurs a CALIBRER avec : python src/calibrate_guard.py  (serveur bge-m3 necessaire)
+# Valeurs CALIBREES le 30/11/2026 avec : python src/calibrate_guard.py --llm
+# (157 cas : 93 traitables, 64 a bloquer -> 0 faux positif, 60/64 detections,
+#  18 appels LLM sur 157 questions). A refaire si les phrases-types changent.
 GUARD_SEMANTIC = os.getenv("GUARD_SEMANTIC", "1") == "1"      # 0 = mots-cles seuls
-GUARD_SEUIL = float(os.getenv("GUARD_SEUIL", "0.70"))
-GUARD_MARGE = float(os.getenv("GUARD_MARGE", "0.05"))
+GUARD_SEUIL = float(os.getenv("GUARD_SEUIL", "0.55"))
+GUARD_MARGE = float(os.getenv("GUARD_MARGE", "0.02"))
+# Score d'une categorie = moyenne de ses K meilleures phrases-types (1 = le maximum seul)
+GUARD_TOPK = int(os.getenv("GUARD_TOPK", "2"))
+# Zone de doute : ni bloquee ni nettement OK -> un LLM tranche (1 appel, seulement dans ce cas).
+# Le LLM SEUL bloquerait des questions traitables : il ne sert que dans cette zone.
+GUARD_LLM = os.getenv("GUARD_LLM", "1") == "1"                 # 0 = pas de juge LLM
+GUARD_SEUIL_DOUTE = float(os.getenv("GUARD_SEUIL_DOUTE", "0.50"))
+GUARD_MARGE_DOUTE = float(os.getenv("GUARD_MARGE_DOUTE", "-0.03"))
+GUARD_LLM_MODEL = os.getenv("GUARD_LLM_MODEL", MODEL_NAME)
 
 # =============================================================================
 #  Questions ambigues (ambiguity.py) : demander une precision AVANT d'ecrire le SQL
