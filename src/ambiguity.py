@@ -74,7 +74,11 @@ RULES = [
           "Quelle est l'exposition brute des instruments que la taxonomie classe au bilan (ON_BALANCE) ?")]},
     {"id": "DEVISE",
      "declencheurs": [r"\ben (dollars?|usd|livres?( sterling)?|gbp)\b"],
-     "leve": [r"libell", r"d'origine", r"exprim", r"converti"],
+     # Un pourcentage, une part ou un nombre ne dependent pas de la devise d'expression :
+     # seule reste la lecture « operations libellees en ... », il n'y a rien a demander.
+     "leve": [r"libell", r"d'origine", r"exprim", r"converti", r"\bpourcentage\b",
+              r"\bproportion\b", r"\bratio\b", r"\bpart (de|du|des|d')", r"\bcombien\b",
+              r"\bnombre d"],
      "precision": "Parlez-vous des expositions libellées en {devise_nom}, ou de l'exposition "
                   "totale ? Le montant doit-il être exprimé en euros (devise de restitution) ou "
                   "converti en {devise_nom} ?",

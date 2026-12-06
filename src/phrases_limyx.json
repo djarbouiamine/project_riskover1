@@ -1,7 +1,5 @@
 {
  "OK": [
-  "Quel est le montant total des expositions EAD brutes en euros ?",
-  "Montre les montants en euros des sûretés allouées aux expositions brutes.",
   "Give the number of guarantors by country of residence.",
   "Combien de contreparties ont un secteur NACE classé dans le secteur de la finance ?",
   "List the counterparties with EAD net exposures and that are listed on the stock exchange.",
@@ -10,10 +8,8 @@
   "Montre les montants des expositions EAD nettes par pays de résidence.",
   "List the countries of residence of counterparties with off-balance sheet exposures.",
   "Combien de contreparties ont des expositions EAD brutes et sont liées par des liens de contrôle ?",
-  "Répartis les expositions EAD brutes par type de contrepartie.",
   "Donne le nombre de contreparties par pays de risque.",
   "Show the amounts of allocated guarantees by country of residence.",
-  "Combien de contreparties ont des expositions EAD nettes inférieures à 100 000 euros ?",
   "What is the total amount of EAD net exposures by country of residence?",
   "Combien de contreparties ont des liens de contrôle avec d'autres entités du groupe ?",
   "Give the number of counterparties by type of counterparty.",
@@ -22,12 +18,10 @@
   "How many counterparties have EAD net exposures and are in default?",
   "Donne le nombre de contreparties par secteur NACE.",
   "Show the amounts of EAD net exposures by type of counterparty.",
-  "Liste les pays de résidence des contreparties en défaut.",
   "How many counterparties have EAD gross exposures above 500,000 euros?",
   "Show the amounts of EAD net exposures by currency of origin.",
   "Combien de contreparties ont des expositions EAD nettes et sont cotées en bourse ?",
   "Montre les montants des expositions EAD brutes par secteur NACE.",
-  "How many counterparties have EAD gross exposures and are part of a controlled group?",
-  "Liste les pays de résidence des contreparties qui ont des expositions bilan."
+  "How many counterparties have EAD gross exposures and are part of a controlled group?"
  ]
 }

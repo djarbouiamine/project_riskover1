@@ -19,7 +19,6 @@ RISKOVER_DB_PATH = Path(os.getenv("RISKOVER_DB_PATH", DB_DIR / "limyx.db"))
 MAX_ROWS = int(os.getenv("MAX_ROWS", "200"))      # lignes max renvoyees par la base (LIMIT)
 SHOW_ROWS = int(os.getenv("SHOW_ROWS", "10"))     # lignes affichees a l'ecran
 SQL_TIMEOUT_S = int(os.getenv("SQL_TIMEOUT_S", "30"))  # duree max d'une requete SQL (secondes)
-ANSWER_ROWS = int(os.getenv("ANSWER_ROWS", "50"))  # lignes donnees au modele qui redige la reponse
 
 # Logs
 LOGS_DIR = BASE_DIR / "logs"
@@ -93,3 +92,28 @@ GUARD_LLM_MODEL = os.getenv("GUARD_LLM_MODEL", MODEL_NAME)
 #    bench_text2sql.py : aucune precision ne doit etre demandee sur les 21 questions claires.
 AMBIGUITY_LLM = os.getenv("AMBIGUITY_LLM", "0") == "1"
 AMBIGUITY_MODEL = os.getenv("AMBIGUITY_MODEL", MODEL_NAME)
+
+# =============================================================================
+#  Catalogue semantique (planificateur.py) : le modele REMPLIT un plan, le code ecrit le SQL
+# =============================================================================
+# Double lecture : chaque lecteur remplit le plan sans voir l'autre ; si les plans ne
+# donnent pas les memes chiffres, on demande a l'utilisateur de choisir.
+# Un lecteur s'ecrit modele/variante[/think] (A = plan direct, B = reformulation puis plan),
+# separes par des virgules. Un seul lecteur = pas de double lecture.
+PLAN_LECTEURS = os.getenv("PLAN_LECTEURS", f"{SQL_MODEL}/A,{SQL_MODEL}/B")
+# Sortie structuree d'Ollama : "schema" (JSON limite aux noms du catalogue), "json", "aucun"
+PLAN_FORMAT = os.getenv("PLAN_FORMAT", "schema")
+# Meme question + meme snapshot + meme catalogue -> meme plan, donc meme chiffre
+# (fichier data/cache/plans_<base>.json ; 0 = toujours relire la question)
+PLAN_CACHE = os.getenv("PLAN_CACHE", "1") == "1"
+# solve() passe d'abord par le catalogue (reponse verifiee) ; le text-to-SQL libre ne sert
+# que hors catalogue (reponse marquee « non verifiee »). 0 = text-to-SQL libre seul.
+PLAN_ACTIF = os.getenv("PLAN_ACTIF", "1") == "1"
+# Requetes de reference (src/requetes_reference.json, validees par un expert) : meme
+# question -> plan valide reutilise ; question proche -> montree au modele comme exemple.
+# Desactivees automatiquement pendant les benchmarks (bench_plan.py).
+PLAN_REFERENCES = os.getenv("PLAN_REFERENCES", "1") == "1"
+# Hors catalogue, le SQL libre est ecrit DEUX fois (la seconde avec un autre echantillonnage).
+# Resultats differents -> aucun chiffre (statut « incertain ») plutot qu'un chiffre douteux.
+# 0 = une seule redaction (plus rapide, moins prudent).
+SQL_LIBRE_DOUBLE = os.getenv("SQL_LIBRE_DOUBLE", "1") == "1"

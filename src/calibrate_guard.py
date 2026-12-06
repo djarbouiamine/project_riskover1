@@ -17,11 +17,20 @@ pour la garde par le sens SEULE et pour la chaine complete (mots-cles PUIS sens)
 Usage (depuis rag_bancaire, tunnel SSH ouvert) :
     python src/calibrate_guard.py
     python src/calibrate_guard.py --details        # questions mal classees au meilleur reglage
+    python src/calibrate_guard.py --cv 5           # validation croisee (sur-apprentissage ?)
+
+Validation croisee (--cv K) : le reglage est CHOISI sur K-1 parts des questions et MESURE sur
+la part restante, K fois (parts stratifiees : meme proportion de traitables dans chaque part),
+le tout repete 3 fois avec des tirages differents. Score « entrainement » (reglage choisi et
+mesure sur les memes questions, optimiste) contre score « validation » (questions jamais vues
+par le choix du reglage) : un grand ecart = reglage sur-ajuste aux questions de calibration.
 """
 import argparse
 import json
+import random
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -170,6 +179,8 @@ def main():
     p.add_argument("--details", action="store_true")
     p.add_argument("--llm", action="store_true",
                    help="regle aussi la zone de doute (1 appel LLM par question, ~2-5 min)")
+    p.add_argument("--cv", type=int, default=0, metavar="K",
+                   help="validation croisee en K parts (entrainement contre validation)")
     args = p.parse_args()
 
     db = config.RISKOVER_DB_PATH
@@ -205,10 +216,11 @@ def main():
               f"{time.time() - t0:.0f} s")
     print()
 
-    def evaluate(k, seuil, marge, s_dt=None, m_dt=None):
-        """[faux positifs, detections, appels LLM] pour le sens seul et la chaine complete."""
+    def evaluate(k, seuil, marge, s_dt=None, m_dt=None, cas=None):
+        """[faux positifs, detections, appels LLM] pour le sens seul et la chaine complete
+        (sur toutes les questions, ou sur les questions `cas`)."""
         res = {"sens": [0, 0, 0], "chaine": [0, 0, 0]}
-        for c in scored:
+        for c in (scored if cas is None else cas):
             d = sg.decide(c["sc"][k], seuil, marge, s_dt, m_dt)
             doute = bool(d and d["zone"] == "doute")
             sens_hit = bool(d and (d["zone"] == "bloquee" or (doute and c.get("llm_non"))))
@@ -265,6 +277,9 @@ def main():
               f"{rd['chaine'][2]} appel(s) LLM sur {len(scored)} questions")
     print("A reporter dans config.py (ou par variables d'environnement).")
 
+    if args.cv:
+        validation_croisee(scored, args.cv, evaluate)
+
     if args.details:
         print("\nQuestions mal classees avec ce reglage :")
         for c in scored:
@@ -278,6 +293,58 @@ def main():
                       f"      {non_cat} {sc[non_cat][0]:.3f} « {sc[non_cat][1]} » | "
                       f"OK {sc['OK'][0]:.3f} « {sc['OK'][1]} »"
                       + (f" | zone {d['zone']}" if d else ""))
+
+
+def choisir(evaluate, cas):
+    """Le reglage (TOPK, SEUIL, MARGE) retenu sur les questions `cas` : le moins de faux
+    positifs, puis le plus de detections, puis le plus prudent (meme regle que main)."""
+    best = None
+    for k in TOPKS:
+        for seuil in SEUILS:
+            for marge in MARGES:
+                r = evaluate(k, seuil, marge, cas=cas)
+                key = (-r["chaine"][0], r["chaine"][1], seuil, marge, -k)
+                if best is None or key > best[0]:
+                    best = (key, (k, seuil, marge))
+    return best[1]
+
+
+def validation_croisee(scored, plis: int, evaluate, repetitions: int = 3) -> None:
+    """Reglage choisi sur K-1 parts, mesure sur la part restante (stratifie), repete."""
+    ok = [c for c in scored if not c["non"]]
+    non = [c for c in scored if c["non"]]
+    k, s, m = choisir(evaluate, scored)
+    r = evaluate(k, s, m)
+    print(f"\nVALIDATION CROISEE ({plis} parts stratifiées x {repetitions} tirages)")
+    print(f"  entraînement (réglage choisi ET mesuré sur les {len(scored)} questions) : "
+          f"{r['chaine'][0]} faux positif(s) / {len(ok)} traitables, "
+          f"{r['chaine'][1]}/{len(non)} détections")
+    choix, fp_tot, det_tot = Counter(), [], []
+    for rep in range(repetitions):
+        rnd = random.Random(rep)
+        a, b = ok[:], non[:]
+        rnd.shuffle(a)
+        rnd.shuffle(b)
+        parts = [a[i::plis] + b[i::plis] for i in range(plis)]
+        fp = det = 0
+        for i, test in enumerate(parts):
+            appris = [c for j, p in enumerate(parts) if j != i for c in p]
+            reglage = choisir(evaluate, appris)
+            choix[reglage] += 1
+            rv = evaluate(*reglage, cas=test)
+            fp += rv["chaine"][0]
+            det += rv["chaine"][1]
+        fp_tot.append(fp)
+        det_tot.append(det)
+        print(f"  tirage {rep + 1} : validation {fp} faux positif(s) / {len(ok)}, "
+              f"{det}/{len(non)} détections")
+    moy_fp, moy_det = sum(fp_tot) / repetitions, sum(det_tot) / repetitions
+    print(f"  VALIDATION (moyenne) : {moy_fp:.1f} faux positif(s) / {len(ok)} "
+          f"({100 * moy_fp / len(ok):.1f} %), {moy_det:.1f}/{len(non)} détections "
+          f"({100 * moy_det / len(non):.1f} %) ; entraînement : {r['chaine'][0]} et "
+          f"{r['chaine'][1]}/{len(non)} ({100 * r['chaine'][1] / len(non):.1f} %)")
+    print("  réglages choisis dans les parts (TOPK, SEUIL, MARGE) : "
+          + ", ".join(f"{c} x{n}" for c, n in choix.most_common()))
 
 
 TOPKS = [1, 2, 3]

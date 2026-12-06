@@ -1,2 +1,3 @@
 requests
 openpyxl     # lecture de MODELE_BASE.xlsx (load_limyx.py)
+streamlit    # interface (app.py)

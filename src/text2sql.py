@@ -53,14 +53,12 @@ import config
 
 OLLAMA_URL = config.OLLAMA_URL
 SQL_MODEL = config.SQL_MODEL
-ANSWER_MODEL = config.MODEL_NAME
 DB_PATH = Path(config.RISKOVER_DB_PATH)
 LOG_FILE = Path(config.QUERY_LOG_PATH)
 
 # Limites (modifiables dans config.py, par variable d'environnement ou par option --limit / --show)
 MAX_ROWS = config.MAX_ROWS            # lignes max renvoyees par la base (LIMIT ajoute au SQL)
 SHOW_ROWS = config.SHOW_ROWS          # lignes affichees a l'ecran
-ANSWER_ROWS = config.ANSWER_ROWS      # lignes donnees au modele qui redige la reponse
 MAX_RETRIES = 3        # corrections possibles apres la 1re requete (erreur, jointure, valeur...)
 HORS_BASE = "HORS_BASE"
 
@@ -816,9 +814,11 @@ def _think_value(raw: str):
     return {"true": True, "false": False}.get(raw, raw)   # "low" / "medium" / "high" (gpt-oss)
 
 
-def ask_llm(model: str, messages: list) -> str:
-    payload = {"model": model, "messages": messages, "stream": False,
-               "options": {"temperature": 0, "num_ctx": NUM_CTX}}
+def ask_llm(model: str, messages: list, temperature: float = 0, seed: Optional[int] = None) -> str:
+    options = {"temperature": temperature, "num_ctx": NUM_CTX}
+    if seed is not None:
+        options["seed"] = seed
+    payload = {"model": model, "messages": messages, "stream": False, "options": options}
     think = _think_value(config.SQL_THINK)
     if think is not None:
         payload["think"] = think       # raisonnement : false (qwen3) ou low/medium/high (gpt-oss)
@@ -826,6 +826,9 @@ def ask_llm(model: str, messages: list) -> str:
     r.raise_for_status()
     text = r.json()["message"]["content"]
     return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+
+
+_ASK_LLM = ask_llm          # l'appel reel (les tests peuvent remplacer text2sql.ask_llm)
 
 
 # =============================================================================
@@ -862,23 +865,112 @@ def get_linking_tools(db_path: Path = None, embed_fn=None):
     return _linking_cache[key]
 
 
+def _modules_reponse():
+    """Imports tardifs : catalogue et planificateur importent eux-memes text2sql."""
+    try:
+        from src import catalogue, controles, planificateur, reponse
+    except ImportError:  # lancement direct depuis src/
+        import catalogue
+        import controles
+        import planificateur
+        import reponse
+    return catalogue, controles, planificateur, reponse
+
+
+def _resultat_vide(question: str) -> Dict:
+    return {"status": "echec", "question": question, "sql": "", "sql_brut": "",
+            "cols": [], "rows": [], "answer": "", "attempts": 0, "erreurs": [],
+            "tables_selectionnees": [], "valeurs_trouvees": [], "source": "",
+            "verifie": False}
+
+
+def _detail_valeurs(catalogue, req, db_path) -> Optional[Dict]:
+    """Un total sur plusieurs valeurs d'un filtre (« Allemagne et France ») : le detail
+    valeur par valeur est calcule aussi et montre sous le total. L'analyste voit les deux
+    lectures (le total et chaque valeur), quelle que soit celle qu'il avait en tete."""
+    p = req.plan
+    if p["axes"] or any(p.get(k) for k in ("classement", "seuil", "compter",
+                                            "synthese_classement")):
+        return None
+    for f in p["filtres"]:
+        if f["op"] == "=" and len(f["valeurs"]) >= 2:
+            try:
+                req2 = catalogue.compiler({**catalogue.plan_propre(p), "axes": [f["axe"]]},
+                                          db_path)
+                r = catalogue.executer(req2, db_path)
+            except Exception:                    # noqa: BLE001 - le detail est un bonus
+                return None
+            return {"axe": f["axe"], "plan": req2.plan, "cols": r["cols"], "rows": r["rows"]}
+    return None
+
+
+def _reponse_catalogue(res: Dict, req, resultat: Optional[Dict], decision: str, db_path,
+                       log: Callable = lambda *a: None) -> Dict:
+    """Execute un plan du catalogue, le controle, et remplit la reponse (chiffres ecrits
+    par le programme)."""
+    catalogue, controles, _, reponse = _modules_reponse()
+    if resultat is None:
+        resultat = catalogue.executer(req, db_path)
+    ctrl = controles.controles(req, resultat, db_path)
+    res.update(status="ok", source="catalogue", decision=decision,
+               verifie=controles.tous_ok(ctrl), controles=ctrl,
+               plan=catalogue.plan_propre(req.plan), plan_complet=req.plan,
+               interpretation=req.interpretation, definitions=req.definitions,
+               sql=req.sql, cols=resultat["cols"], rows=resultat["rows"],
+               nb_total=resultat["nb_total"], tronque=resultat["tronque"])
+    detail = _detail_valeurs(catalogue, req, db_path)
+    if detail:
+        res["detail_valeurs"] = detail
+    res["answer"] = reponse.phrase(res)
+    log(f"[Catalogue] {decision} : {req.interpretation}")
+    for c in ctrl:
+        log(f"[Controle] {'ok' if c['ok'] else 'ECHEC'} : {c['controle']} {c['detail']}")
+    return res
+
+
+def solve_plan(question: str, plan: Dict, db_path: Path = None,
+               decision: str = "choix_utilisateur", memoriser: bool = True,
+               verbose: bool = False) -> Dict:
+    """Repond avec un plan precis : la lecture choisie par l'analyste apres un desaccord
+    des lecteurs. Le choix est memorise : la meme question ne sera plus redemandee."""
+    catalogue, _, planificateur, _ = _modules_reponse()
+    db_path = Path(db_path or DB_PATH)
+    res = _resultat_vide(question)
+    req = catalogue.compiler(plan, db_path)
+    if memoriser:
+        planificateur.memoriser(question, req.plan, db_path, source=decision)
+    return _reponse_catalogue(res, req, None, decision, db_path,
+                              print if verbose else (lambda *a: None))
+
+
 def solve(question: str, model: str = None, db_path: Path = None,
           with_answer: bool = True, verbose: bool = False,
           llm: Callable[[str, list], str] = None,
-          linking: Optional[bool] = None, embed_fn=None) -> Dict:
-    """Question -> SQL -> resultat.
+          linking: Optional[bool] = None, embed_fn=None,
+          plan: Optional[bool] = None, plan_llm: Callable = None,
+          _seconde: bool = False) -> Dict:
+    """Question -> reponse.
 
+    Ordre : gardes -> ambiguite -> CATALOGUE (le modele choisit un plan, le programme ecrit
+    le SQL ; deux lectures independantes) -> text-to-SQL libre seulement si la question
+    sort du catalogue (reponse marquee « non verifiee »).
+
+    plan    : None = config.PLAN_ACTIF ; False = text-to-SQL libre seul (bench_text2sql).
     linking : None = automatique (active si la base a >= LINKING_MIN_TABLES tables),
               True / False pour forcer. Avec linking, seules les tables utiles et les
               valeurs trouvees dans la question sont envoyees au modele.
 
-    status : 'ok'             requete executee (rows peut etre vide)
-             'precision'      question ambigue : res['lectures'] = questions reformulees
+    status : 'ok'             requete executee (rows peut etre vide) ; source = 'catalogue'
+                              (verifie = controles passes) ou 'sql_libre' (non verifie)
+             'precision'      question ambigue ou lectures en desaccord : res['lectures']
+                              = questions reformulees ou plans a choisir (solve_plan)
              'refus'          garde d'entree : question refusee, SANS appel au modele
              'hors_livraison' garde d'entree : notion absente de la livraison, SANS appel
              'hors_base'      le modele dit que la base ne peut pas repondre (regle 7)
              'valeur_absente' une valeur demandee n'existe pas dans la base
              'echec'          aucune requete valide apres les corrections
+             'incertain'      SQL libre : deux redactions independantes donnent des
+                              resultats differents -> aucun chiffre montre
     """
     model = model or SQL_MODEL
     llm = llm or ask_llm
@@ -889,9 +981,7 @@ def solve(question: str, model: str = None, db_path: Path = None,
         if verbose:
             print(*a)
 
-    res = {"status": "echec", "question": question, "sql": "", "sql_brut": "",
-           "cols": [], "rows": [], "answer": "", "attempts": 0, "erreurs": [],
-           "tables_selectionnees": [], "valeurs_trouvees": []}
+    res = _resultat_vide(question)
 
     # Garde d'entree, AVANT tout appel au modele :
     #   1. mots-cles (guard.py) : refus + notions hors livraison connues
@@ -918,6 +1008,35 @@ def solve(question: str, model: str = None, db_path: Path = None,
         res.update(status="precision", regle=amb["regle"], answer=amb["answer"],
                    question_a_poser=amb["question_a_poser"], lectures=amb["lectures"])
         return res
+
+    # Le CATALOGUE d'abord : le modele choisit un plan JSON (deux lectures independantes),
+    # le programme ecrit le SQL, l'execute et le controle. Desaccord -> l'analyste choisit.
+    if config.PLAN_ACTIF if plan is None else plan:
+        catalogue, _, planificateur, _ = _modules_reponse()
+        if catalogue.disponible(db_path):
+            t0 = time.time()
+            d = planificateur.planifier(question, db_path, llm=plan_llm)
+            res["duree_plan_s"] = round(time.time() - t0, 1)
+            res["lectures_plan"] = [{k: l.get(k) for k in ("lecteur", "statut", "plan",
+                                                           "lecture", "raison", "duree",
+                                                           "regles", "doute")}
+                                    for l in d.get("lectures", [])]
+            res["regles_lecture"] = d.get("regles", [])
+            if d["statut"] == "plan":
+                return _reponse_catalogue(res, d["requete"], d.get("resultat"), d["source"],
+                                          db_path, log)
+            if d["statut"] == "desaccord":
+                log(f"[Catalogue] lectures en desaccord : {d['raison']}")
+                log_query(f"-- {question}", "PRECISION (double lecture)")
+                res.update(status="precision", regle="DOUBLE_LECTURE",
+                           question_a_poser=d["question_a_poser"],
+                           raison_precision=d.get("raison", ""),
+                           answer=d["question_a_poser"],
+                           lectures=[{"label": c["label"], "plan": c["plan"]}
+                                     for c in d["choix"]])
+                return res
+            res["raison_hors_catalogue"] = d.get("raison", "")
+            log(f"[Catalogue] hors catalogue : {d.get('raison')} -> text-to-SQL libre")
     hors_livraison = guard.prompt_section(db_path)
 
     use_linking = linking if linking is not None else \
@@ -1077,24 +1196,52 @@ def solve(question: str, model: str = None, db_path: Path = None,
     if n > SHOW_ROWS:
         log(f"    ... {n - SHOW_ROWS} autre(s) ligne(s) non affichee(s) (option --show)")
 
+    # Hors catalogue : requete ecrite librement par le modele -> jamais « verifiee ».
+    # La phrase de reponse est ecrite par le programme (aucun chiffre ecrit par un modele).
+    res.update(source="sql_libre", verifie=False)
+
+    # Seconde redaction independante (echantillonnage different) : si elle ne donne pas le
+    # meme resultat, le modele hesite -> aucun chiffre n'est montre (« incertain »).
+    if config.SQL_LIBRE_DOUBLE and not _seconde:
+        r2 = solve(question, model=model, db_path=db_path, with_answer=False, verbose=verbose,
+                   llm=_redaction_variante(llm), linking=linking, embed_fn=embed_fn,
+                   plan=False, _seconde=True)
+        res["sql_seconde"] = r2.get("sql", "")
+        d = {"cols": res["cols"], "rows": res["rows"]}
+        if r2["status"] == "ok" and (_inclus(d, r2) or _inclus(r2, d)):
+            res["redactions_concordantes"] = True
+            log("[SQL libre] seconde redaction : meme resultat")
+        else:
+            log(f"[SQL libre] seconde redaction differente ({r2['status']}) : incertain")
+            res.update(status="incertain", cols_premiere=res["cols"], rows_premiere=res["rows"],
+                       cols=[], rows=[],
+                       answer="Je ne suis pas sûr de la réponse : la question sort du catalogue "
+                              "vérifié, et deux rédactions indépendantes de la requête ne "
+                              "donnent pas le même résultat. Reformulez plus précisément "
+                              "(chiffre voulu, périmètre, regroupement), ou faites vérifier les "
+                              "deux requêtes (détails) par un expert.")
+            return res
     if with_answer:
-        res["answer"] = write_answer(question, res, llm, db_name=schema.db_id)
+        res["answer"] = _modules_reponse()[3].phrase(res)
     return res
 
 
-def write_answer(question: str, res: Dict, llm=None, db_name: str = "") -> str:
-    llm = llm or ask_llm
-    return llm(ANSWER_MODEL, [
-        {"role": "system", "content":
-            "Réponds en français, clairement et brièvement. Utilise seulement le résultat "
-            "fourni, n'invente aucun chiffre. Si le résultat est vide, dis que l'information "
-            "n'existe pas dans la base. "
-            f"Cite la source : « base SQL {db_name or 'interrogée'}, table(s) … ». "
-            "Ne propose jamais d'exécuter du SQL."},
-        {"role": "user", "content":
-            f"Question : {question}\nRequête : {res['sql']}\n"
-            f"Colonnes : {res['cols']}\nNombre total de lignes : {len(res['rows'])}\n"
-            f"Résultat : {res['rows'][:ANSWER_ROWS]}"}])
+def _redaction_variante(llm: Callable) -> Callable:
+    """Le meme modele, echantillonne autrement (temperature, graine) : une seconde redaction
+    independante. Un autre appelant (faux modele des tests) est garde tel quel."""
+    if llm is not _ASK_LLM:
+        return llm
+    return lambda model, messages: _ASK_LLM(model, messages, temperature=0.7, seed=1)
+
+
+def _inclus(a: Dict, b: Dict) -> bool:
+    """Toutes les colonnes et lignes du resultat a se retrouvent dans b (check_sql)."""
+    try:
+        from src.check_sql import compare
+    except ImportError:
+        from check_sql import compare
+    q = {"colonnes": list(a["cols"]), "lignes": [list(r) for r in a["rows"]], "ordre": False}
+    return compare(q, b["cols"], b["rows"])[0]
 
 
 def set_limits(max_rows: Optional[int] = None, show_rows: Optional[int] = None) -> None:
@@ -1113,8 +1260,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("question", nargs="?", help="Question (sinon mode interactif)")
     p.add_argument("--model", default=SQL_MODEL, help="Modele text-to-SQL")
-    p.add_argument("--no-answer", action="store_true", help="Sans reponse en francais")
-    p.add_argument("--show-prompt", action="store_true", help="Affiche le prompt envoye")
+    p.add_argument("--sans-catalogue", action="store_true",
+                   help="text-to-SQL libre seul (sans plan du catalogue)")
+    p.add_argument("--sql", action="store_true", help="Affiche la requete executee")
+    p.add_argument("--show-prompt", action="store_true", help="Affiche la taille du prompt")
     p.add_argument("--db", default=str(DB_PATH), help="Base SQLite a interroger")
     p.add_argument("--linking", choices=["auto", "on", "off"], default="auto",
                    help="Schema linking (auto : active pour les grandes bases)")
@@ -1126,35 +1275,49 @@ def main():
     set_limits(args.limit, args.show)
     db = Path(args.db)
     linking = {"auto": None, "on": True, "off": False}[args.linking]
+    plan = False if args.sans_catalogue else None
+    reponse = _modules_reponse()[3]
+    try:
+        from src import journal
+    except ImportError:
+        import journal
 
-    print(f"Modele SQL : {args.model} | Modele reponse : {ANSWER_MODEL} | Base : {db} | "
-          f"Limite : {MAX_ROWS} lignes (affichees : {SHOW_ROWS})")
+    def repondre(calcul: Callable[[], Dict], origine: str) -> Dict:
+        t0 = time.time()
+        r = calcul()
+        if args.show_prompt and "prompt_tokens_estimes" in r:
+            print(f"[Prompt ~{r['prompt_tokens_estimes']} tokens]")
+        print()
+        print(reponse.carte_texte(r, montrer_sql=args.sql, lignes_max=SHOW_ROWS))
+        journal.ecrire(f"{time.time():.0f}", r, round(time.time() - t0, 1), origine=origine)
+        return r
+
+    print(f"Modele : {args.model} | Base : {db} | Catalogue : "
+          f"{'non' if args.sans_catalogue else 'oui'} | Limite : {MAX_ROWS} lignes "
+          f"(affichees : {SHOW_ROWS})")
     questions = [args.question] if args.question else iter(
         lambda: input("\nQuestion (vide pour quitter) : ").strip(), "")
     for q in questions:
-        r = solve(q, model=args.model, db_path=db, with_answer=not args.no_answer,
-                  verbose=True, linking=linking)
-        if args.show_prompt and "prompt_tokens_estimes" in r:
-            print(f"[Prompt ~{r['prompt_tokens_estimes']} tokens]")
-        print(f"[Statut] {r['status']}")
-        if r["answer"]:
-            print(f"[Reponse] {r['answer']}")
-        # Question ambigue : l'analyste choisit une lecture, puis on repond a la question
-        # reformulee (complete en elle-meme, aucune memoire de conversation necessaire)
+        r = repondre(lambda: solve(q, model=args.model, db_path=db, verbose=True,
+                                   linking=linking, plan=plan), "terminal")
+        # Precision : l'analyste choisit une lecture. Lecture du catalogue -> on calcule ce
+        # plan (et on le retient) ; question reformulee -> on repond a cette question.
         while r["status"] == "precision" and sys.stdin.isatty():
             choix = input("Votre choix (numéro, ou réponse libre ; vide pour passer) : ").strip()
             if not choix:
                 break
             if choix.isdigit() and 1 <= int(choix) <= len(r["lectures"]):
-                q2 = r["lectures"][int(choix) - 1]["question"]
+                lecture = r["lectures"][int(choix) - 1]
+                if lecture.get("plan"):
+                    r = repondre(lambda: solve_plan(r["question"], lecture["plan"], db_path=db,
+                                                    verbose=True), f"choix {choix}")
+                    continue
+                q2 = lecture["question"]
             else:                      # reponse en texte libre -> le LLM reecrit la question
                 q2 = ambiguity.rewrite(r["question"], r["question_a_poser"], choix, ask_llm)
             print(f"\n[Question reformulee] {q2}")
-            r = solve(q2, model=args.model, db_path=db, with_answer=not args.no_answer,
-                      verbose=True, linking=linking)
-            print(f"[Statut] {r['status']}")
-            if r["answer"]:
-                print(f"[Reponse] {r['answer']}")
+            r = repondre(lambda: solve(q2, model=args.model, db_path=db, verbose=True,
+                                       linking=linking, plan=plan), "précision")
 
 
 if __name__ == "__main__":

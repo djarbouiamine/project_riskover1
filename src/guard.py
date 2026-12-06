@@ -128,10 +128,12 @@ LIMYX_HORS_LIVRAISON = [
                "effectivement une exposition",
      "debloquer": "ajouter LM_INS_COLLATERAL à la livraison"},
     {"id": "ENCOURS_DEVISE",
-     # (pas « encours d'EAD / d'exposition » : c'est l'exposition, qui est livree)
-     "motifs": [r"\bencours\b(?! (d'ead|d'exposition|de l'ead|de l'exposition|ead|au bilan))",
-                r"\boutstanding", r"\bnominal\b",
-                r"(montant|solde) .{0,30}(dans|en) (sa|leur) devise d'origine"],
+     # « encours » seul (« encours net de X ») = l'exposition, livree en euros : seul l'encours
+     # EN DEVISE D'ORIGINE, nominal ou contractuel est porte par les instruments, non livres.
+     # (avant : tout « encours » etait refuse, regle tiree d'UNE question d'Ahmed, N09)
+     "motifs": [r"\b(encours|montant|solde)\b.{0,40}\b(dans|en) (sa|leur|la) devise d'origine",
+                r"\bencours (nominal|contractuel|restant du|initial)",
+                r"\boutstanding", r"\bnominal\b"],
      "raison": "l'encours en devise d'origine est porté par les tables d'instruments (LM_INS_*), "
                "non livrées ; dans LM_EXPO_RESULT tous les montants sont déjà convertis en euros",
      "debloquer": "ajouter les instruments (par exemple LM_INS_LOAN) à la livraison"},
@@ -164,7 +166,10 @@ LIMYX_DOMAINE = [
     r"\bfrance\b", r"\bresiden", r"\bnettes?\b", r"\bbrutes?\b", r"\bdefaut", r"\btype",
     r"\bliens?\b", r"\bcontrol", r"\bdetention", r"\bactionna", r"\bhypothe", r"\bgage",
     r"\boperations?\b", r"\byens?\b", r"\blivres? sterling", r"\bfrancs? suisses?",
+    r"\bfacteurs? de conversion\b", r"\bccf\b",
 ]
+# verif_catalogue (point 11) verifie que chaque libelle du catalogue passe ce controle : ce que
+# le catalogue sait calculer n'est jamais « hors domaine ».
 
 RULESETS = {
     "limyx": {"refus": LIMYX_REFUS, "hors_livraison": LIMYX_HORS_LIVRAISON,
