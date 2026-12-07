@@ -1,0 +1,11 @@
+# Theme de l'interface RisKover (streamlit run app.py)
+[theme]
+base = "light"
+primaryColor = "#1E4FD8"
+backgroundColor = "#F6F8FB"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#14213D"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"

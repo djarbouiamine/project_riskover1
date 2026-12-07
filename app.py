@@ -18,6 +18,7 @@ AVANT le chiffre) -> reponse -> tableau -> actions -> details (definitions, cont
 from __future__ import annotations
 
 import csv
+import html
 import io
 import sys
 import time
@@ -52,9 +53,36 @@ LEGENDE = ("verifie", "lecture_simple", "non_verifie", "precision", "incertain",
 
 st.markdown("""
 <style>
-  .block-container {padding-top: 2rem; max-width: 1200px;}
-  [data-testid="stChatMessage"] {padding-top: .25rem; padding-bottom: .25rem;}
+  .block-container {padding-top: 1.5rem; max-width: 1100px;}
+  #MainMenu, footer {visibility: hidden;}
+  /* en-tete */
+  .rk-hero {background: linear-gradient(120deg, #14213D 0%, #1E4FD8 100%); color: #fff;
+            border-radius: 16px; padding: 1.4rem 1.8rem; margin-bottom: 1.2rem;}
+  .rk-hero h1 {color: #fff; font-size: 1.7rem; margin: 0 0 .3rem 0; padding: 0;}
+  .rk-hero p {color: #DCE6FF; margin: 0; font-size: .95rem;}
+  .rk-pastilles {margin-top: .8rem;}
+  .rk-pastilles span {display: inline-block; background: rgba(255,255,255,.14);
+            border: 1px solid rgba(255,255,255,.25); border-radius: 999px;
+            padding: .15rem .7rem; margin: 0 .35rem .35rem 0; font-size: .8rem;}
+  /* cartes */
+  [data-testid="stVerticalBlockBorderWrapper"] {background: #fff; border-radius: 14px;
+            box-shadow: 0 1px 3px rgba(20,33,61,.08);}
+  [data-testid="stChatMessage"] {background: transparent; padding: .3rem 0;}
+  .rk-chiffre {font-size: 1.25rem; font-weight: 600; color: #14213D; line-height: 1.5;
+            border-left: 4px solid #1E4FD8; padding: .2rem 0 .2rem .8rem; margin: .6rem 0;}
+  .rk-compris {background: #EEF3FF; border-radius: 10px; padding: .55rem .8rem;
+            font-size: .92rem; color: #24365F; margin: .5rem 0;}
+  .rk-titre-section {font-size: .8rem; text-transform: uppercase; letter-spacing: .06em;
+            color: #6B7A99; margin: .4rem 0 .3rem 0;}
+  /* boutons */
+  .stButton button {border-radius: 10px;}
   [data-testid="stExpander"] summary p {font-size: .9rem;}
+  /* barre laterale */
+  [data-testid="stSidebar"] {background: #FFFFFF; border-right: 1px solid #E3E8F0;}
+  .rk-etat {border-radius: 10px; padding: .5rem .75rem; font-size: .88rem; font-weight: 500;}
+  .rk-ok {background: #E7F7EE; color: #11663A;}
+  .rk-ko {background: #FDECEC; color: #A11B1B;}
+  .rk-warn {background: #FFF4E0; color: #8A5300;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -168,7 +196,7 @@ def choix_lectures(entree: dict, derniere: bool) -> None:
 def actions(entree: dict) -> None:
     """Avis 👍 / 👎 (journal), CSV, validation comme reference (expert)."""
     res = entree["res"]
-    c1, c2, c3, c4 = st.columns([1, 1, 3, 3])
+    c1, c2, c3, c4, _ = st.columns([.55, .55, 1.1, 2.6, 4], gap="small")
     for col, cle, symbole, aide in ((c1, "bon", "👍", "La réponse est juste"),
                                     (c2, "faux", "👎", "La réponse est fausse ou ne répond "
                                                        "pas à la question")):
@@ -179,7 +207,7 @@ def actions(entree: dict) -> None:
                 journal.avis(entree["id"], cle)
                 st.rerun()
     with c3:
-        st.download_button("Télécharger le résultat (CSV)", csv_resultat(res),
+        st.download_button("⬇️ CSV", csv_resultat(res),
                            file_name="resultat_riskover.csv", mime="text/csv",
                            key=f"{entree['id']}_csv")
     with c4:
@@ -234,7 +262,8 @@ def carte(entree: dict, derniere: bool) -> None:
     with st.container(border=True):
         bandeau(res)
         if res.get("interpretation"):
-            st.markdown(f"🔎 **Compris :** {res['interpretation']}")
+            st.markdown(f'<div class="rk-compris">🔎 <b>Compris :</b> '
+                        f'{html.escape(res["interpretation"])}</div>', unsafe_allow_html=True)
 
         if res["status"] == "precision":
             choix_lectures(entree, derniere)
@@ -248,7 +277,7 @@ def carte(entree: dict, derniere: bool) -> None:
             return
 
         principal, _, detail = (res.get("answer") or reponse.phrase(res)).partition(" Détail (")
-        st.markdown(f"#### {principal}")
+        st.markdown(f'<div class="rk-chiffre">{html.escape(principal)}</div>', unsafe_allow_html=True)
         if detail:
             st.markdown(f"Détail ({detail}")
         titres, lignes = reponse.tableau(res)
@@ -265,49 +294,60 @@ def carte(entree: dict, derniere: bool) -> None:
 # =============================================================================
 #  Page
 # =============================================================================
+def poser_exemple(q: str) -> None:
+    st.session_state.a_traiter = {"type": "question", "question": q, "origine": "exemple"}
+
+
 with st.sidebar:
-    st.header("🏦 RisKover")
+    st.markdown("## 🏦 RisKover")
     st.caption("Expositions de crédit · base Limyx · lecture seule")
     joignable, manquants = etat_serveur()
     if not joignable:
-        st.error("Serveur du modèle injoignable : ouvrez le tunnel SSH vers le GPU.")
+        etat = ("rk-ko", "● Modèle injoignable : ouvrez le tunnel SSH vers le GPU")
     elif manquants:
-        st.warning("Modèle(s) absent(s) du serveur : " + ", ".join(manquants))
+        etat = ("rk-warn", "● Modèle(s) absent(s) : " + ", ".join(manquants))
     else:
-        st.success("Serveur du modèle : connecté")
-    try:
-        st.caption(f"Snapshot et version du catalogue : `{empreinte()}`")
-    except Exception:
-        pass
-    st.caption(f"Lecteurs : {', '.join(str(l) for l in planificateur.lecteurs_config())}")
+        etat = ("rk-ok", "● Modèle connecté")
+    st.markdown(f'<div class="rk-etat {etat[0]}">{etat[1]}</div>', unsafe_allow_html=True)
 
-    st.subheader("Exemples")
-    for q in EXEMPLES:
-        if st.button(q, key=f"ex_{q}", width="stretch"):
-            st.session_state.a_traiter = {"type": "question", "question": q,
-                                          "origine": "exemple"}
-    with st.expander("Lire les badges"):
-        for cle in LEGENDE:
-            s, t, e = reponse.BADGES[cle]
-            st.markdown(f":{COULEUR.get(s, 'gray')}-badge[{s} {t}]  \n:gray[{e}]")
+    st.markdown('<div class="rk-titre-section">Badges de confiance</div>',
+                unsafe_allow_html=True)
+    for cle in LEGENDE:
+        s, t, e = reponse.BADGES[cle]
+        st.markdown(f":{COULEUR.get(s, 'gray')}-badge[{s} {t}]", help=e)
+
     st.divider()
-    if st.button("Effacer la conversation", width="stretch"):
+    if st.button("🗑️ Nouvelle conversation", width="stretch"):
         st.session_state.historique = []
         st.rerun()
+    with st.expander("Informations techniques"):
+        try:
+            st.caption(f"Snapshot et catalogue : `{empreinte()}`")
+        except Exception:
+            pass
+        st.caption("Lecteurs : " + ", ".join(str(l) for l in planificateur.lecteurs_config()))
 
-st.title("Questions sur les expositions")
-st.caption("Chaque chiffre vient d'une requête exécutée sur la base, jamais d'un modèle de "
-           "langue ; le badge dit à quel point la réponse est vérifiée.")
+st.markdown("""
+<div class="rk-hero">
+  <h1>Questions sur les expositions</h1>
+  <p>Chaque chiffre vient d'une requête exécutée sur la base, jamais d'un modèle de langue.
+     Le badge dit à quel point la réponse est vérifiée.</p>
+  <div class="rk-pastilles"><span>Exposition brute / nette</span><span>Pays &amp; continents</span>
+     <span>Secteurs NACE</span><span>Groupes</span><span>Garanties &amp; sûretés</span>
+     <span>Taux de change</span></div>
+</div>""", unsafe_allow_html=True)
 
 if not st.session_state.historique and not st.session_state.a_traiter:
-    with st.container(border=True):
-        st.markdown(
-            "Posez une question en français sur le portefeuille : **exposition nette ou "
-            "brute**, par **pays**, **secteur NACE**, **type de contrepartie**, **groupe**, "
-            "**garanties et sûretés**, **taux de change**...  \n"
-            ":gray[Le modèle choisit seulement quoi calculer dans un catalogue validé ; le "
-            "programme écrit le SQL, l'exécute et contrôle le résultat. Une question comprise "
-            "de deux façons vous est renvoyée : vous choisissez.]")
+    st.markdown('<div class="rk-titre-section">Essayez une question</div>',
+                unsafe_allow_html=True)
+    colonnes = st.columns(2)
+    for i, q in enumerate(EXEMPLES):
+        with colonnes[i % 2]:
+            st.button(f"💬 {q}", key=f"ex_{i}", width="stretch",
+                      on_click=poser_exemple, args=(q,))
+    st.caption("Le modèle choisit seulement quoi calculer dans un catalogue validé ; le "
+               "programme écrit le SQL, l'exécute et contrôle le résultat. Une question "
+               "comprise de deux façons vous est renvoyée : vous choisissez.")
 
 question = st.chat_input("Votre question (ex. : exposition nette par continent de résidence)")
 if question:
@@ -315,18 +355,18 @@ if question:
                                   "origine": "saisie"}
 
 for i, entree in enumerate(st.session_state.historique):
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar="🧑‍💼"):
         st.markdown(entree["question"] + (f"  \n:gray[*({entree['origine']})*]"
                                           if entree.get("origine") not in (None, "saisie")
                                           else ""))
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar="🏦"):
         carte(entree, derniere=(i == len(st.session_state.historique) - 1))
 
 if st.session_state.a_traiter:
     action, st.session_state.a_traiter = st.session_state.a_traiter, None
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar="🧑‍💼"):
         st.markdown(action["question"])
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar="🏦"):
         with st.spinner("Lecture de la question (deux lectures indépendantes), calcul et "
                         "contrôles…"):
             executer(action)
